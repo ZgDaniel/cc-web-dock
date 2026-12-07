@@ -1,0 +1,36 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+packages/*/dist/
+release/
+.vite/
+.cache/
+coverage/
+*.tsbuildinfo
+
+# Local environment & private credentials
+.env
+.env.local
+.env.*
+!.env.example
+PROJECT.md
+config/dev.json
+dev.json
+*.local.json
+*.pem
+*.key
+*.cfg
+
+# Temporary, logs & editor/OS files
+.tmp/
+tmp/
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

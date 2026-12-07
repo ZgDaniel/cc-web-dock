@@ -1,0 +1,31 @@
+{
+  "name": "cc-web-dock",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "bun run --filter @claudedock/web dev",
+    "build": "bun run --filter @claudedock/web build",
+    "build:web": "bun run --filter @claudedock/web build",
+    "typecheck": "bun run --filter '*' typecheck && bunx tsc --noEmit -p tools/tsconfig.json",
+    "test": "bun test packages",
+    "version:check": "bun run tools/package/check-version.ts",
+    "verify": "bun run version:check && bun run typecheck && bun run test",
+    "package:agent": "bun run tools/package/build-agent.ts",
+    "package:hub": "bun run tools/package/build-hub.ts",
+    "package:release": "bun run tools/package/build-github-release.ts",
+    "package:verify": "bun run tools/package/verify-package.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^22.15.0",
+    "@types/pngjs": "^6.0.5",
+    "@xterm/headless": "^6.0.0",
+    "fflate": "^0.8.3",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.0"
+  }
+}

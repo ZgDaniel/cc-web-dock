@@ -1,0 +1,38 @@
+import type { LogLevel } from "./log";
+
+export interface DockEnv {
+  home?: string;
+  claudeCmd?: string[];
+  agyCmd?: string[];
+  launcher?: string;
+  startupDir?: string;
+  logLevel: LogLevel;
+}
+function parseCmdJson(raw: string | undefined): string[] | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const p: unknown = JSON.parse(raw);
+    if (Array.isArray(p) && p.every((x) => typeof x === "string") && p.length > 0) return p as string[];
+  } catch { /* ignore */ }
+  return undefined;
+}
+export function getEnv(source: Record<string, string | undefined> = process.env): DockEnv {
+  const claudeCmd = parseCmdJson(source.CLAUDEDOCK_CLAUDE_CMD);
+  const agyCmd = parseCmdJson(source.CLAUDEDOCK_AGY_CMD);
+  const lvl = source.CLAUDEDOCK_LOG_LEVEL;
+  const logLevel: LogLevel = lvl === "debug" || lvl === "warn" || lvl === "error" ? lvl : "info";
+  return {
+    home: source.CLAUDEDOCK_HOME || undefined,
+    claudeCmd,
+    agyCmd,
+    launcher: source.CLAUDEDOCK_LAUNCHER || undefined,
+    startupDir: source.CLAUDEDOCK_STARTUP_DIR || undefined,
+    logLevel,
+  };
+}
+export function claudeCmdOverride(source: Record<string, string | undefined> = process.env): string[] | undefined {
+  return getEnv(source).claudeCmd;
+}
+export function agyCmdOverride(source: Record<string, string | undefined> = process.env): string[] | undefined {
+  return getEnv(source).agyCmd;
+}

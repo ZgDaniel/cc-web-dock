@@ -1,0 +1,240 @@
+import { useSyncExternalStore } from "react";
+
+export interface SlashMacro {
+  id: string;
+  /** 以 / 开头，例如 /cf、/github、/ssh */
+  cmd: string;
+  desc: string;
+  /** 未传参数时自动填入的默认指令 */
+  defaultArgs?: string;
+  /** 展开模板，支持 {{args}} 与 {{configPath}} 占位符 */
+  template: string;
+  enabled: boolean;
+  builtin?: boolean;
+}
+
+export interface SlashMacroConfig {
+  configPath: string;
+  macros: SlashMacro[];
+}
+
+const MACRO_STORAGE_KEY = "ccd.macros";
+export const DEFAULT_DEV_CONFIG_PATH = ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_DEV_CONFIG_PATH ?? "").trim();
+
+export const DEFAULT_BUILTIN_MACROS: SlashMacro[] = [
+  {
+    id: "builtin-cf",
+    cmd: "/cf",
+    desc: "Cloudflare DNS / 域名 / 缓存操作",
+    defaultArgs: "列出所有已配置的 Cloudflare 域名及概况",
+    enabled: true,
+    builtin: true,
+    template: [
+      "请按以下步骤执行 Cloudflare 相关操作：",
+      "1. 使用文件读取工具查看 {{configPath}} 中的 cloudflare 配置（token / apiToken 与 zones）",
+      "2. 通过 Cloudflare API v4（https://api.cloudflare.com/client/v4，Header Authorization: Bearer <token>）完成操作",
+      "3. 根据用户需求匹配对应域名，必要时先通过 GET /zones 查询 zone_id",
+      "4. 严格禁止在回复或日志中打印、回显任何完整 API Token 或敏感密钥",
+      "5. 操作完成后简要汇报结果",
+      "",
+      "用户指令：{{args}}",
+    ].join("\n"),
+  },
+  {
+    id: "builtin-github",
+    cmd: "/github",
+    desc: "GitHub 仓库 / 推送 / PR / Release 操作",
+    defaultArgs: "列出所有已配置的 GitHub 仓库",
+    enabled: true,
+    builtin: true,
+    template: [
+      "请按以下步骤执行 GitHub 相关操作：",
+      "1. 使用文件读取工具查看 {{configPath}} 中的 github 配置（token 与仓库列表）",
+      "2. 根据用户指令匹配对应仓库（按 name 或 notes 字段），使用读取到的 token 进行 git 或 API 认证",
+      "3. 严格禁止在回复中打印、回显任何完整 Token 或凭据内容",
+      "4. 操作完成后简要汇报结果",
+      "",
+      "用户指令：{{args}}",
+    ].join("\n"),
+  },
+  {
+    id: "builtin-ssh",
+    cmd: "/ssh",
+    desc: "SSH 远程服务器命令执行",
+    defaultArgs: "列出所有已配置的 SSH 主机",
+    enabled: true,
+    builtin: true,
+    template: [
+      "请按以下步骤执行 SSH 远程操作：",
+      "1. 使用文件读取工具查看 {{configPath}} 中的 ssh 主机配置",
+      "2. 根据用户指令匹配对应主机（按 name 或 description），按主机配置中的认证方式（私钥或密码）执行远程命令",
+      "3. 严格禁止在回复中打印任何私钥内容或密码明文",
+      "4. 操作完成后简要汇报结果",
+      "",
+      "用户指令：{{args}}",
+    ].join("\n"),
+  },
+];
+
+export function normalizeMacroCmd(raw: string): string {
+  const cleaned = raw.trim().replace(/^\/+/, "").replace(/[^a-zA-Z0-9_-]/g, "").toLowerCase();
+  return cleaned ? `/${cleaned}` : "";
+}
+
+function defaultState(): SlashMacroConfig {
+  return {
+    configPath: DEFAULT_DEV_CONFIG_PATH,
+    macros: DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m })),
+  };
+}
+
+function loadMacros(): SlashMacroConfig {
+  try {
+    const raw = localStorage.getItem(MACRO_STORAGE_KEY);
+    if (!raw) return defaultState();
+    const parsed = JSON.parse(raw) as Partial<SlashMacroConfig>;
+    let configPath = typeof parsed.configPath === "string" && parsed.configPath.trim()
+      ? parsed.configPath.trim()
+      : DEFAULT_DEV_CONFIG_PATH;
+    if (DEFAULT_DEV_CONFIG_PATH && configPath.endsWith("/cc-web/config/dev.json") && !DEFAULT_DEV_CONFIG_PATH.endsWith("/cc-web/config/dev.json")) {
+      configPath = DEFAULT_DEV_CONFIG_PATH;
+    }
+    const list = Array.isArray(parsed.macros)
+      ? parsed.macros.filter((m): m is SlashMacro =>
+        !!m && typeof m.id === "string" && typeof m.cmd === "string" && typeof m.template === "string")
+      : DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m }));
+    return { configPath, macros: list };
+  } catch {
+    return defaultState();
+  }
+}
+
+let state: SlashMacroConfig = loadMacros();
+const listeners = new Set<() => void>();
+
+function commit(next: SlashMacroConfig): void {
+  state = next;
+  try { localStorage.setItem(MACRO_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+  for (const fn of listeners) fn();
+}
+
+export function useMacroConfig(): SlashMacroConfig {
+  return useSyncExternalStore(
+    (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    () => state,
+  );
+}
+
+export function setMacroConfigPath(path: string): void {
+  const trimmed = path.trim() || DEFAULT_DEV_CONFIG_PATH;
+  commit({ ...state, configPath: trimmed });
+}
+
+export function upsertMacro(input: {
+  id?: string;
+  cmd: string;
+  desc: string;
+  defaultArgs?: string;
+  template: string;
+  enabled?: boolean;
+}): { ok: true } | { ok: false; error: string } {
+  const cmd = normalizeMacroCmd(input.cmd);
+  if (!cmd) return { ok: false, error: "命令名只能包含字母、数字、下划线或连字符（例如 /cf）" };
+  if (!input.template.trim()) return { ok: false, error: "展开模板不能为空" };
+
+  const duplicate = state.macros.find((m) => m.cmd.toLowerCase() === cmd && m.id !== input.id);
+  if (duplicate) return { ok: false, error: `命令 ${cmd} 已存在` };
+
+  if (input.id) {
+    commit({
+      ...state,
+      macros: state.macros.map((m) => (m.id === input.id ? {
+        ...m,
+        cmd,
+        desc: input.desc.trim() || "自定义快捷指令",
+        defaultArgs: input.defaultArgs?.trim() || undefined,
+        template: input.template.trim(),
+        enabled: input.enabled ?? m.enabled,
+      } : m)),
+    });
+    return { ok: true };
+  }
+
+  const id = `macro_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  commit({
+    ...state,
+    macros: [
+      ...state.macros,
+      {
+        id,
+        cmd,
+        desc: input.desc.trim() || "自定义快捷指令",
+        defaultArgs: input.defaultArgs?.trim() || undefined,
+        template: input.template.trim(),
+        enabled: input.enabled ?? true,
+      },
+    ],
+  });
+  return { ok: true };
+}
+
+export function toggleMacroEnabled(id: string): void {
+  commit({
+    ...state,
+    macros: state.macros.map((m) => (m.id === id ? { ...m, enabled: !m.enabled } : m)),
+  });
+}
+
+export function deleteMacro(id: string): void {
+  commit({
+    ...state,
+    macros: state.macros.filter((m) => m.id !== id),
+  });
+}
+
+export function resetBuiltinMacros(): void {
+  const customOnly = state.macros.filter((m) => !m.builtin);
+  commit({
+    configPath: state.configPath || DEFAULT_DEV_CONFIG_PATH,
+    macros: [...DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m })), ...customOnly],
+  });
+}
+
+/**
+ * 检查用户输入是否命中已启用的斜杠宏；若命中则返回展开后的指令文本。
+ * 展开首行固定带 `[快捷指令 /cmd] <参数>` 标记，便于前端气泡折叠为简洁展示，
+ * 同时避免以 `/` 开头而被 CLI 误判为未知原生斜杠命令。
+ */
+export function expandSlashMacro(raw: string): { matched: true; cmd: string; expanded: string } | { matched: false } {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return { matched: false };
+  const spaceIdx = trimmed.search(/[\s\n]/);
+  const head = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+  const rest = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx).trim();
+
+  const macro = state.macros.find((m) => m.enabled && m.cmd.toLowerCase() === head);
+  if (!macro) return { matched: false };
+
+  const effectiveArgs = rest || macro.defaultArgs || "";
+  const body = macro.template
+    .replaceAll("{{configPath}}", state.configPath || DEFAULT_DEV_CONFIG_PATH)
+    .replaceAll("{{args}}", effectiveArgs || "（无附加参数）");
+
+  const headerLine = `[快捷指令 ${macro.cmd}]${effectiveArgs ? ` ${effectiveArgs}` : ""}`;
+  return {
+    matched: true,
+    cmd: macro.cmd,
+    expanded: `${headerLine}\n\n${body}`,
+  };
+}
+
+/** 解析用户消息气泡中的快捷指令展开内容，用于气泡简洁折叠展示 */
+export function parseMacroDisplay(text: string): { cmd: string; summary: string; body: string } | null {
+  const m = /^\[快捷指令 (\/[a-zA-Z0-9_-]+)\][ \t]*([^\n]*)\r?\n\r?\n([\s\S]+)$/.exec(text);
+  if (!m) return null;
+  return {
+    cmd: m[1] ?? "",
+    summary: (m[2] ?? "").trim(),
+    body: (m[3] ?? "").trim(),
+  };
+}

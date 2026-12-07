@@ -1,0 +1,30 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "{{URL}}",
+    "ANTHROPIC_AUTH_TOKEN": "{{KEY}}",
+    "ANTHROPIC_MODEL": "{{MODEL}}",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "demo-claude",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "demo-claude-pro",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "demo-claude-fast",
+    "ANTHROPIC_REASONING_MODEL": "{{MODEL}}",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "demo-claude-fast",
+    "CLAUDE_CODE_EFFORT_LEVEL": "medium",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "480000"
+  },
+  "model": "{{MODEL}}",
+  "availableModels": ["demo-claude", "demo-claude-fast", "demo-claude-pro", "demo-claude-altra", "gemini-4-argon", "cc-opus-5-5", "cc-sonnet-5-5"],
+  "modelPicker": {
+    "options": [
+      { "model": "demo-claude", "label": "demo-claude", "description": "默认", "behavesAs": "claude-opus-4-8" },
+      { "model": "demo-claude-fast", "label": "demo-claude-fast", "description": "快速", "behavesAs": "claude-opus-4-8" },
+      { "model": "demo-claude-pro", "label": "demo-claude-pro", "description": "增强", "behavesAs": "claude-opus-4-8" },
+	  { "model": "demo-claude-altra", "label": "demo-claude-altra", "description": "超强", "behavesAs": "claude-opus-4-8" },
+      { "model": "gemini-4-argon", "label": "gemini-4-argon", "description": "Gemini" },
+      { "model": "cc-opus-5-5", "label": "cc-opus-5-5", "description": "Opus 5.5" },
+      { "model": "cc-sonnet-5-5", "label": "cc-sonnet-5-5", "description": "Sonnet 5.5" }
+    ],
+    "replaceBuiltInOptions": true
+  },
+  "includeCoAuthoredBy": false,
+  "skipDangerousModePermissionPrompt": true
+}
