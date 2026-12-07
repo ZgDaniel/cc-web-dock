@@ -2,10 +2,11 @@
  * 多 API 渠道档案管理（兼容 carrox-switch 的三行 .cfg 格式，并支持可选第 4 行 engine = claude | agy）。
  * 所有 .cfg 仅保存在 VPS 本机 ~/.claudedock/profiles/（0700/0600），绝不向前端暴露明文 Key。
  */
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentEngine, ProfileSummary } from "@claudedock/shared";
 import { atomicWriteFileSync } from "./atomic-write";
+import { deleteEnvCaseInsensitive } from "./env";
 import { isKeyMissing, parseCfgLines } from "./profile";
 
 export interface StoredProfile {
@@ -167,8 +168,23 @@ export interface SaveProfileInput {
   engine?: AgentEngine | null;
 }
 
-/** 新建或更新 .cfg 渠道（编辑时若 key 留空则保留原 Key 不变；重命名时自动清理旧文件） */
-export function saveStoredProfile(home: string, input: SaveProfileInput): { ok: true; summary: ProfileSummary } | { ok: false; code: string; message: string } {
+function isSameFileOnDisk(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (a === b) return true;
+  try {
+    const sa = statSync(a);
+    const sb = statSync(b);
+    if (sa.ino && sb.ino) return sa.ino === sb.ino && sa.dev === sb.dev;
+  } catch { /* ignore */ }
+  return (platform === "win32" || platform === "darwin") && a.toLowerCase() === b.toLowerCase();
+}
+
+/** 新建或更新 .cfg 渠道（编辑时若 key 留空则保留原 Key 不变；重命名时兼容大小写不敏感文件系统并自动清理旧文件） */
+export function saveStoredProfile(
+  home: string,
+  input: SaveProfileInput,
+  opts: { platform?: NodeJS.Platform } = {},
+): { ok: true; summary: ProfileSummary } | { ok: false; code: string; message: string } {
+  const platform = opts.platform ?? process.platform;
   const name = input.name.trim();
   const prevName = input.prevName?.trim();
   if (!isSafeProfileName(name)) {
@@ -196,7 +212,10 @@ export function saveStoredProfile(home: string, input: SaveProfileInput): { ok: 
   }
 
   const targetPath = profileFilePath(home, name);
-  if (prevName && prevName !== name && existsSync(targetPath)) {
+  const isRename = Boolean(prevName && prevName !== name);
+  const isCaseOnlyRename = Boolean(isRename && prevName!.toLowerCase() === name.toLowerCase());
+  const sameUnderlying = Boolean(isCaseOnlyRename && existsSync(sourcePath) && existsSync(targetPath) && isSameFileOnDisk(sourcePath, targetPath, platform));
+  if (isRename && existsSync(targetPath) && !sameUnderlying) {
     return { ok: false, code: "exists", message: `已存在同名渠道「${name}」` };
   }
 
@@ -212,11 +231,27 @@ export function saveStoredProfile(home: string, input: SaveProfileInput): { ok: 
   if (input.engine === "claude" || input.engine === "agy") {
     lines.push(`engine = ${input.engine}`);
   }
-  atomicWriteFileSync(targetPath, `${lines.join("\n")}\n`);
-  try { chmodSync(targetPath, 0o600); } catch { /* ignore */ }
+  const content = `${lines.join("\n")}\n`;
 
-  if (prevName && prevName !== name && existsSync(sourcePath)) {
-    try { unlinkSync(sourcePath); } catch { /* ignore */ }
+  if (sameUnderlying) {
+    // Windows / macOS 大小写不敏感文件系统上的仅改大小写重命名：
+    // 先把旧目录项移至临时名，再原子写入新大小写目标名，避免目标保留旧大小写或被后续 unlink 误删
+    const stashPath = `${sourcePath}.rename-${process.pid}-${Date.now().toString(36)}.tmp`;
+    renameSync(sourcePath, stashPath);
+    try {
+      atomicWriteFileSync(targetPath, content);
+      try { chmodSync(targetPath, 0o600); } catch { /* ignore */ }
+    } catch (e) {
+      try { renameSync(stashPath, sourcePath); } catch { /* ignore */ }
+      throw e;
+    }
+    try { rmSync(stashPath, { force: true }); } catch { /* ignore */ }
+  } else {
+    atomicWriteFileSync(targetPath, content);
+    try { chmodSync(targetPath, 0o600); } catch { /* ignore */ }
+    if (isRename && existsSync(sourcePath) && !isSameFileOnDisk(sourcePath, targetPath, platform)) {
+      try { unlinkSync(sourcePath); } catch { /* ignore */ }
+    }
   }
 
   return {
@@ -293,6 +328,7 @@ export function prepareAgyProfileLaunch(runDirPath: string, profile: StoredProfi
   const baseUrl = normalizeGeminiBaseUrl(profile.url);
   const cfgObj: Record<string, unknown> = {
     modelProvider: "gemini",
+    altScreenMode: "default",
   };
   const customModels: Record<string, { modelName: string; label: string }> = {};
 
@@ -335,12 +371,35 @@ export function prepareAgyProfileLaunch(runDirPath: string, profile: StoredProfi
   return { settingsPath, modelArg, envPatch, envRemove };
 }
 
-/** 清理 agy OAuth 官方登录模式下的 Gemini API 覆盖环境变量，确保复用本机 OAuth 登录态 */
+/**
+ * 为未选 API 渠道的 agy（Google OAuth 默认登录态）写出隔离 agy-settings.json，
+ * 注入 altScreenMode: "default" 防止 Windows ConPTY 备用屏幕模式下画面错乱/丢回滚。
+ */
+export function writeAgyDefaultSettings(runDirPath: string, baseSettingsPath?: string): string {
+  let base: Record<string, unknown> = {};
+  if (baseSettingsPath && existsSync(baseSettingsPath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(baseSettingsPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        base = parsed as Record<string, unknown>;
+      }
+    } catch { /* ignore */ }
+  }
+  const cfgObj: Record<string, unknown> = {
+    ...base,
+    altScreenMode: "default",
+  };
+  const settingsPath = join(runDirPath, "agy-settings.json");
+  mkdirSync(runDirPath, { recursive: true, mode: 0o700 });
+  atomicWriteFileSync(settingsPath, JSON.stringify(cfgObj, null, 2));
+  try { chmodSync(settingsPath, 0o600); } catch { /* ignore */ }
+  return settingsPath;
+}
+
+/** 清理 agy OAuth 官方登录模式下的 Gemini API 覆盖环境变量（大小写不敏感），确保复用本机 OAuth 登录态 */
 export function stripAgyApiKeyEnv(env: Record<string, string>): Record<string, string> {
-  const next = { ...env };
-  delete next.GEMINI_API_KEY;
-  delete next.GOOGLE_API_KEY;
-  delete next.GOOGLE_GEMINI_BASE_URL;
+  const next: Record<string, string> = { ...env };
+  deleteEnvCaseInsensitive(next, ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"]);
   return next;
 }
 

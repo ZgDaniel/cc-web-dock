@@ -267,7 +267,13 @@ test("v1.3.10 双版本号展示、[u] 更新核心原地重载，以及方案 A
   let relaunches = 0;
   const r1 = await run(f, ["u", ENTER], {
     sleep: (ms) => Bun.sleep(Math.min(ms, 200)),
-    updateDeps: { fetchFn: mockFetch, platform: "win32", stopDaemonFn: async () => undefined, startDaemonFn: async () => undefined },
+    updateDeps: {
+      fetchFn: mockFetch,
+      platform: "win32",
+      smokeTestFn: async () => ({ ok: true, output: "9.9.9" }),
+      stopDaemonFn: async () => undefined,
+      startDaemonFn: async () => undefined,
+    },
     relaunchFn: () => { relaunches++; return 0; },
   });
   expect(r1.code).toBe(0);
@@ -296,7 +302,13 @@ test("v1.3.10 双版本号展示、[u] 更新核心原地重载，以及方案 A
   let reqRelaunches = 0;
   const r2 = await run(f, [], {
     sleep: (ms) => Bun.sleep(Math.min(ms, 200)),
-    updateDeps: { fetchFn: reqFetch, platform: "win32", stopDaemonFn: async () => undefined, startDaemonFn: async () => undefined },
+    updateDeps: {
+      fetchFn: reqFetch,
+      platform: "win32",
+      smokeTestFn: async () => ({ ok: true, output: "9.9.9" }),
+      stopDaemonFn: async () => undefined,
+      startDaemonFn: async () => undefined,
+    },
     relaunchFn: () => { reqRelaunches++; return 0; },
   });
   expect(r2.code).toBe(0);

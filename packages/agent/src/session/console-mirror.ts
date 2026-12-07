@@ -1,5 +1,79 @@
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import type { PtyProcess } from "./pty";
 import { Mirror9001Filter } from "./mirror-filter";
+
+export const STD_OUTPUT_HANDLE = -11;
+export const ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
+export const DISABLE_NEWLINE_AUTO_RETURN = 0x0008;
+
+export interface WinConsoleVtApi {
+  getStdHandle(nStdHandle: number): unknown;
+  getConsoleMode(handle: unknown): number | null;
+  setConsoleMode(handle: unknown, mode: number): boolean;
+}
+
+let winVtApiCache: WinConsoleVtApi | null | undefined;
+function defaultWinConsoleVtApi(): WinConsoleVtApi | null {
+  if (winVtApiCache !== undefined) return winVtApiCache;
+  if (process.platform !== "win32") return (winVtApiCache = null);
+  try {
+    const lib = dlopen("kernel32.dll", {
+      GetStdHandle: { args: [FFIType.i32], returns: FFIType.ptr },
+      GetConsoleMode: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+      SetConsoleMode: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+    });
+    const syms = lib.symbols as unknown as {
+      GetStdHandle: (n: number) => unknown;
+      GetConsoleMode: (h: unknown, p: unknown) => number;
+      SetConsoleMode: (h: unknown, mode: number) => number;
+    };
+    winVtApiCache = {
+      getStdHandle: (n) => syms.GetStdHandle(n),
+      getConsoleMode: (h) => {
+        const buf = new Uint32Array(1);
+        return syms.GetConsoleMode(h, ptr(buf)) ? (buf[0]! >>> 0) : null;
+      },
+      setConsoleMode: (h, mode) => Boolean(syms.SetConsoleMode(h, mode >>> 0)),
+    };
+  } catch {
+    winVtApiCache = null;
+  }
+  return winVtApiCache;
+}
+
+/**
+ * Windows 控制台开启 VT 输出与禁用自动换行回折（ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN），
+ * 防止 ConPTY 转发 ANSI 序列（如 TUI 整屏重绘）时出现叠字/错行；返回幂等恢复函数以便退出时还原原模式。
+ */
+export function enableWindowsConsoleVt(opts: {
+  platform?: NodeJS.Platform;
+  api?: WinConsoleVtApi | null;
+} = {}): (() => void) | null {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32") return null;
+  const api = opts.api !== undefined ? opts.api : defaultWinConsoleVtApi();
+  if (!api) return null;
+  try {
+    const handle = api.getStdHandle(STD_OUTPUT_HANDLE);
+    if (!handle || handle === -1 || handle === -1n || handle === 0xffffffff || handle === 0xffffffffffffffffn) {
+      return null;
+    }
+    const origMode = api.getConsoleMode(handle);
+    if (origMode === null || !Number.isFinite(origMode)) return null;
+    const desired = (origMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN) >>> 0;
+    const ok = api.setConsoleMode(handle, desired)
+      || api.setConsoleMode(handle, (origMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) >>> 0);
+    if (!ok) return null;
+    let restored = false;
+    return () => {
+      if (restored) return;
+      restored = true;
+      try { api.setConsoleMode(handle, origMode >>> 0); } catch { /* ignore */ }
+    };
+  } catch {
+    return null;
+  }
+}
 
 export interface MirrorStdin {
   on(event: "data", cb: (d: string | Uint8Array) => void): unknown;
@@ -23,6 +97,8 @@ export interface ConsoleMirrorOptions {
   isNarrow?: () => boolean;
   onExitNarrow?: (size: WindowSize) => void;
   onPcKey?: () => void;
+  /** 测试用：替换 Windows 控制台 VT 模式开启逻辑 */
+  enableWinConsoleVt?: () => (() => void) | null;
 }
 
 /**
@@ -62,6 +138,8 @@ export class ConsoleMirror {
   private isNarrowFn: () => boolean;
   private onExitNarrow?: (size: WindowSize) => void;
   private onPcKey?: () => void;
+  private enableWinVt: () => (() => void) | null;
+  private restoreWinVt: (() => void) | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSize: WindowSize | null = null;
   private started = false;
@@ -80,6 +158,7 @@ export class ConsoleMirror {
     this.isNarrowFn = opts.isNarrow ?? (() => false);
     this.onExitNarrow = opts.onExitNarrow;
     this.onPcKey = opts.onPcKey;
+    this.enableWinVt = opts.enableWinConsoleVt ?? (() => enableWindowsConsoleVt());
     const init = initialPtySize(this.getWindowSize());
     this.cols = init.cols;
     this.rows = init.rows;
@@ -93,6 +172,7 @@ export class ConsoleMirror {
   start(): void {
     if (this.started) return;
     this.started = true;
+    try { this.restoreWinVt = this.enableWinVt(); } catch { this.restoreWinVt = null; }
     try { this.stdin.setRawMode?.(true); } catch { /* 非 TTY 时忽略 */ }
     this.stdin.on("data", (d) => this.handlePcInput(d));
     this.pty.onData((s) => this.handlePtyOutput(s));
@@ -110,6 +190,8 @@ export class ConsoleMirror {
     if (this.resizeTimer) { clearTimeout(this.resizeTimer); this.resizeTimer = null; }
     try { this.filter.flush(); } catch { /* ignore */ }
     try { this.stdin.setRawMode?.(false); } catch { /* ignore */ }
+    try { this.restoreWinVt?.(); } catch { /* ignore */ }
+    this.restoreWinVt = null;
   }
 
   /** 电脑键盘输入（含 daemon.testPcInput 复用同一路径）：转发伪终端并更新 lastPcKeyAt */

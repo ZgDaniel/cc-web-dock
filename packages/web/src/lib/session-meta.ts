@@ -3,6 +3,7 @@ import type { WorkspaceData, WorkspaceGroup, WorkspaceSession, WorkspaceUpdateOp
 import { getBlockCache } from "./block-cache";
 import type { HubClient } from "./hub-client";
 import { newReqId } from "./hub-client";
+import { dedupePaths, normalizePathKey } from "./path-utils";
 import { store } from "../state/store";
 
 export type SessionGroup = WorkspaceGroup;
@@ -49,8 +50,8 @@ function loadLocalMeta(): LocalMeta {
       groups: Array.isArray(parsed.groups) ? parsed.groups.filter((g) => g && typeof g.id === "string" && typeof g.name === "string") : [],
       sessionGroups: parsed.sessionGroups && typeof parsed.sessionGroups === "object" ? parsed.sessionGroups : {},
       aliases: parsed.aliases && typeof parsed.aliases === "object" ? parsed.aliases : {},
-      pinnedDirs: Array.isArray(parsed.pinnedDirs) ? parsed.pinnedDirs.filter((d): d is string => typeof d === "string") : [],
-      recentDirs: Array.isArray(parsed.recentDirs) ? parsed.recentDirs.filter((d): d is string => typeof d === "string") : [],
+      pinnedDirs: Array.isArray(parsed.pinnedDirs) ? dedupePaths(parsed.pinnedDirs.filter((d): d is string => typeof d === "string")) : [],
+      recentDirs: Array.isArray(parsed.recentDirs) ? dedupePaths(parsed.recentDirs.filter((d): d is string => typeof d === "string")) : [],
       seenBlocks: parsed.seenBlocks && typeof parsed.seenBlocks === "object" ? parsed.seenBlocks : {},
     };
   } catch {
@@ -331,19 +332,29 @@ export async function deleteWorkspaceSession(sessionId: string): Promise<void> {
 export function togglePinDir(dir: string): void {
   const trimmed = dir.trim();
   if (!trimmed) return;
-  const curPinned = (cachedSnapshot ?? buildSnapshot()).pinnedDirs.includes(trimmed);
-  const nextList = (list: string[]) => (curPinned ? list.filter((d) => d !== trimmed) : [trimmed, ...list.filter((d) => d !== trimmed)]);
+  const key = normalizePathKey(trimmed);
+  if (!key) return;
+  const snapshot = cachedSnapshot ?? buildSnapshot();
+  const matched = snapshot.pinnedDirs.find((d) => normalizePathKey(d) === key);
+  const curPinned = Boolean(matched);
+  const nextList = (list: string[]) => (
+    curPinned
+      ? list.filter((d) => normalizePathKey(d) !== key)
+      : [trimmed, ...list.filter((d) => normalizePathKey(d) !== key)]
+  );
   mutateMeta(
     (ws) => ({ ...ws, pinnedDirs: nextList(ws.pinnedDirs) }),
     (local) => ({ ...local, pinnedDirs: nextList(local.pinnedDirs) }),
-    { op: "dir.pin", dir: trimmed, pinned: !curPinned },
+    { op: "dir.pin", dir: matched ?? trimmed, pinned: !curPinned },
   );
 }
 
 export function recordRecentDir(dir: string): void {
   const trimmed = dir.trim();
   if (!trimmed) return;
-  const nextList = (list: string[]) => [trimmed, ...list.filter((d) => d !== trimmed)].slice(0, 12);
+  const key = normalizePathKey(trimmed);
+  if (!key) return;
+  const nextList = (list: string[]) => [trimmed, ...list.filter((d) => normalizePathKey(d) !== key)].slice(0, 12);
   mutateMeta(
     (ws) => ({ ...ws, recentDirs: nextList(ws.recentDirs) }),
     (local) => ({ ...local, recentDirs: nextList(local.recentDirs) }),

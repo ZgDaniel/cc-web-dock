@@ -5,7 +5,7 @@ import { APP_VERSION, type AgentEngine, type BrowserMsg } from "@claudedock/shar
 import { resolveAgy } from "../agy-path";
 import { resolveClaude } from "../claude-path";
 import { loadConfig, writeAccessUrl, type DockConfig } from "../config";
-import { getEnv } from "../env";
+import { deleteEnvCaseInsensitive, getEnv } from "../env";
 import { ensureIdentity, ensureLocal, loadIdentity } from "../identity";
 import { initLog, log } from "../log";
 import { configPath, homeDir } from "../paths";
@@ -377,9 +377,9 @@ export async function ensureDaemon(home?: string, timeoutMs = 8000): Promise<boo
 export async function runDaemonForeground(home?: string): Promise<number> {
   const h = home ?? homeDir();
   initLog("daemon", h);
-  // 守护进程若是从某个 Claude Code 会话里启动的，会继承它的会话标记变量；先清掉，避免传给之后拉起的会话（P18-S1）
+  // 守护进程若是从某个 Claude Code / agy 会话里启动的，会继承它的会话标记变量；按大小写不敏感清理，避免传给之后拉起的会话（P18-S1）
   const { NESTED_ENV } = await import("../session/host");
-  for (const k of NESTED_ENV) delete process.env[k];
+  deleteEnvCaseInsensitive(process.env, NESTED_ENV);
   let requestStop: () => void = () => {};
   const handle = await startDaemon({ home: h, onStopRequest: () => requestStop() });
   if (handle.alreadyRunning) { console.log("Claude Dock daemon 已在运行"); return 0; }

@@ -1,6 +1,7 @@
 import { test, expect, afterAll } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadConfig } from "../src/config";
 import { APP_VERSION } from "../src/main-shared";
 import { createLineReader, parseMenuChoice, runMenu, type MenuIO } from "../src/menu/menu";
 import { tmpDir, cleanupDir } from "./util";
@@ -15,6 +16,7 @@ test("P11-S4 menu：输入解析（编号/字母/未知）", () => {
   expect(parseMenuChoice("a", 2)).toEqual({ action: "add" });
   expect(parseMenuChoice("p", 2)).toEqual({ action: "inputPath" });
   expect(parseMenuChoice("c", 2)).toEqual({ action: "continueLast" });
+  expect(parseMenuChoice("e", 2)).toEqual({ action: "engine" });
   expect(parseMenuChoice("q", 2)).toEqual({ action: "qr" });
   expect(parseMenuChoice("r", 2)).toEqual({ action: "rotate" });
   expect(parseMenuChoice("s", 2)).toEqual({ action: "autostart" });
@@ -96,4 +98,37 @@ test("P17 menu：逐行读取只注册一次监听器；Ctrl+C 只取消当前�
   rl.close();
   expect(await p2).toBeNull();
   expect(await read("> ")).toBeNull();
+});
+
+test("menu [e] 切换默认引擎（claude <-> agy）并持久化到 config.json", async () => {
+  const home = tmpDir("menu-engine"); dirs.push(home);
+  writeFileSync(join(home, "config.json"), JSON.stringify({
+    hubUrl: "ws://127.0.0.1:9/agent", deviceToken: "x".repeat(24), deviceName: "menu-pc",
+    workDirs: [], allowAnyDir: false, launcher: "test-inline", e2e: false, defaultEngine: "claude",
+  }), "utf8");
+
+  const printed: string[] = [];
+  const inputs = ["e", "x"];
+  let idx = 0;
+  const code = await runMenu({
+    home,
+    isFirstRun: false,
+    io: { print: (l) => printed.push(l), readLine: async () => inputs[idx++] ?? null },
+    ensureDaemonFn: async () => true,
+  });
+  expect(code).toBe(0);
+  expect(printed.join("\n")).toContain("默认引擎：Claude Code");
+  expect(printed.join("\n")).toContain("默认引擎已切换为：Antigravity (agy)");
+  expect(loadConfig(home).defaultEngine).toBe("agy");
+
+  // 再切回 claude
+  const inputs2 = ["e", "x"];
+  let idx2 = 0;
+  await runMenu({
+    home,
+    isFirstRun: false,
+    io: { print: () => undefined, readLine: async () => inputs2[idx2++] ?? null },
+    ensureDaemonFn: async () => true,
+  });
+  expect(loadConfig(home).defaultEngine).toBe("claude");
 });

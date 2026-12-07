@@ -4,6 +4,8 @@
  * 转换为 BlockEngine 统一的内部事件格式。
  */
 
+import { unwrapAgyArgs } from "./tool-format";
+
 function isRec(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -84,7 +86,7 @@ export class AgyHookAdapter {
         const tc = isRec(rawBody.toolCall) ? rawBody.toolCall : {};
         const toolName = str(tc.name) ?? "unknown";
         const toolUseId = str(tc.id) ?? (typeof rawBody.stepIdx === "number" ? `step-${rawBody.stepIdx}` : undefined);
-        const toolInput = isRec(tc.args) ? tc.args : {};
+        const toolInput = unwrapAgyArgs(tc.args);
         return [{
           event: "PreToolUse",
           body: {
@@ -100,7 +102,7 @@ export class AgyHookAdapter {
         const tc = isRec(rawBody.toolCall) ? rawBody.toolCall : {};
         const toolName = str(tc.name) ?? "unknown";
         const toolUseId = str(tc.id) ?? (typeof rawBody.stepIdx === "number" ? `step-${rawBody.stepIdx}` : undefined);
-        const toolInput = isRec(tc.args) ? tc.args : {};
+        const toolInput = unwrapAgyArgs(tc.args);
         const err = str(rawBody.error);
         if (err) {
           return [{

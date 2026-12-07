@@ -43,8 +43,11 @@ test("P11-S1：cmdText 环境变量前缀与 base64 往返", () => {
 test("P11-S1：wt/start 组装与 shell 选择", () => {
   const enc = "QUJD";
   expect(windowTitle("C:\\proj\\目录;测\"试")).toBe("Claude · 目录测试");
+  expect(windowTitle("C:\\proj\\demo", "", "agy")).toBe("AGY · demo");
   expect(buildWtArgs({ cwd: "C:\\p\\demo", shell: "C:\\pwsh\\pwsh.exe", encoded: enc })).toEqual(["-w", "0", "new-tab", "--title", "Claude · demo", "C:\\pwsh\\pwsh.exe", "-NoLogo", "-EncodedCommand", enc]);
+  expect(buildWtArgs({ cwd: "C:\\p\\demo", shell: "C:\\pwsh\\pwsh.exe", encoded: enc, engine: "agy" })).toEqual(["-w", "0", "new-tab", "--title", "AGY · demo", "C:\\pwsh\\pwsh.exe", "-NoLogo", "-EncodedCommand", enc]);
   expect(buildStartCommandLine({ shell: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", encoded: enc })).toBe(`start "Claude" "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -EncodedCommand ${enc}`);
+  expect(buildStartCommandLine({ shell: "C:\\pwsh\\pwsh.exe", encoded: enc, title: "AGY" })).toBe(`start "AGY" "C:\\pwsh\\pwsh.exe" -NoLogo -EncodedCommand ${enc}`);
   const whichBoth = (n: string) => (n === "pwsh.exe" ? "C:\\pwsh.exe" : n === "wt.exe" ? "C:\\wt.exe" : "C:\\ps.exe");
   const whichNone = () => null;
   expect(pickShell("auto", whichBoth)).toBe("pwsh");

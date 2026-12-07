@@ -38,9 +38,12 @@ export interface PathCheckResult {
   message?: string;
 }
 
-function normKey(p: string): string {
+function normKey(p: string, platform: NodeJS.Platform = process.platform): string {
+  if (/^[a-zA-Z]:[\\/]/.test(p)) {
+    return p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  }
   const n = normalize(resolve(p)).replace(/[\\/]+$/, "");
-  return process.platform === "win32" ? n.toLowerCase() : n;
+  return platform === "win32" ? n.toLowerCase() : n;
 }
 
 /** 将路径解析到真实路径；对于尚不存在的目标（如新上传文件），逐级向上找第一个存在的父目录做 realpath */
@@ -219,17 +222,21 @@ export function buildFileRoots(opts: {
   config: DockConfig;
   currentSession?: { sessionId: string; cwd: string; title: string };
   artifactDirs?: Array<{ dir: string; label: string; sessionId?: string }>;
+  platform?: NodeJS.Platform;
+  existsFn?: (p: string) => boolean;
 }): FileRoot[] {
+  const platform = opts.platform ?? process.platform;
+  const exists = opts.existsFn ?? existsSync;
   const roots: FileRoot[] = [];
   const seen = new Set<string>();
   const push = (r: FileRoot) => {
-    const key = normKey(r.path);
+    const key = normKey(r.path, platform);
     if (seen.has(key)) return;
     seen.add(key);
     roots.push(r);
   };
 
-  if (opts.currentSession?.cwd && existsSync(opts.currentSession.cwd)) {
+  if (opts.currentSession?.cwd && exists(opts.currentSession.cwd)) {
     push({
       id: `cwd:${opts.currentSession.sessionId}`,
       kind: "cwd",
@@ -241,9 +248,9 @@ export function buildFileRoots(opts: {
   }
 
   for (const wd of opts.config.workDirs) {
-    if (!wd.trim() || !existsSync(wd)) continue;
+    if (!wd.trim() || !exists(wd)) continue;
     push({
-      id: `work:${normKey(wd)}`,
+      id: `work:${normKey(wd, platform)}`,
       kind: "work",
       label: basename(wd.replace(/[\\/]+$/, "")) || wd,
       path: wd,
@@ -261,15 +268,33 @@ export function buildFileRoots(opts: {
   });
 
   for (const ad of opts.artifactDirs ?? []) {
-    if (!existsSync(ad.dir)) continue;
+    if (!exists(ad.dir)) continue;
     push({
-      id: `artifact:${normKey(ad.dir)}`,
+      id: `artifact:${normKey(ad.dir, platform)}`,
       kind: "artifact_dir",
       label: `本次涉及外部目录 · ${ad.label}`,
       path: ad.dir,
       readOnly: true,
       ...(ad.sessionId ? { sessionId: ad.sessionId } : {}),
     });
+  }
+
+  // Windows 且 allowAnyDir 开启时，枚举当前存在的本地盘符（A:\ ~ Z:\）方便跨盘浏览
+  if (platform === "win32" && opts.config.allowAnyDir) {
+    for (let code = 65; code <= 90; code++) {
+      const letter = String.fromCharCode(code);
+      const drive = `${letter}:\\`;
+      let ok = false;
+      try { ok = exists(drive); } catch { ok = false; }
+      if (!ok) continue;
+      push({
+        id: `drive:${letter.toLowerCase()}`,
+        kind: "work",
+        label: `本地磁盘 (${letter}:)`,
+        path: drive,
+        readOnly: false,
+      });
+    }
   }
 
   return roots;

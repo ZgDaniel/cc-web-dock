@@ -2,7 +2,7 @@ import { test, expect, afterAll } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteFileSync } from "../src/atomic-write";
+import { atomicWriteFileSync, renameWithRetrySync } from "../src/atomic-write";
 import { tmpDir, cleanupDir } from "./util";
 
 const dir = tmpDir("p19s1");
@@ -75,4 +75,35 @@ test("P19-S1 源码中写临时文件再改名的地方都改用 atomicWriteFile
     expect(s).toContain("atomicWriteFileSync");
   }
   expect(existsSync(join(srcDir, "atomic-write.ts"))).toBe(true);
+});
+
+test("renameWithRetrySync 遇 EPERM/EBUSY/EACCES 自动退避重试，非锁错误立即抛出", () => {
+  const sleeps: number[] = [];
+  const errors = ["EPERM", "EBUSY", "EACCES"];
+  let calls = 0;
+  const stats = renameWithRetrySync("a.tmp", "a.bin", {
+    renameFn: () => {
+      const code = errors[calls++];
+      if (code) {
+        const e = new Error(code) as NodeJS.ErrnoException;
+        e.code = code;
+        throw e;
+      }
+    },
+    sleepFn: (ms) => sleeps.push(ms),
+  });
+  expect(stats.retries).toBe(3);
+  expect(sleeps).toEqual([25, 50, 75]);
+
+  let enoentCalls = 0;
+  expect(() => renameWithRetrySync("x", "y", {
+    renameFn: () => {
+      enoentCalls++;
+      const e = new Error("missing") as NodeJS.ErrnoException;
+      e.code = "ENOENT";
+      throw e;
+    },
+    sleepFn: () => undefined,
+  })).toThrow("missing");
+  expect(enoentCalls).toBe(1);
 });

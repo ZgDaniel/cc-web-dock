@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { selfCommand } from "../self-command";
+import { quoteWinArg } from "./conpty";
 
 export const AGY_BRIDGE_PLUGIN_NAME = "claudedock-bridge";
 
@@ -34,8 +35,17 @@ function writeIfChanged(filePath: string, content: string, mode?: number): void 
   }
 }
 
-export function buildAgyHooksJson(platform: NodeJS.Platform = process.platform): Record<string, unknown> {
-  const runner = (event: AgyHookEvent) => (platform === "win32" ? `hook.cmd ${event}` : `./hook.sh ${event}`);
+export function buildAgyHooksJson(
+  platform: NodeJS.Platform = process.platform,
+  selfCmd: string[] = selfCommand(),
+): Record<string, unknown> {
+  // Windows 下 agy 在用户项目 cwd 中执行 hooks.json 命令（而非插件目录），不能写相对路径 hook.cmd；
+  // 改为直接用 quoteWinArg 拼接绝对路径可执行文件 + hook-forward --from-env，避开 cmd.exe 代码页与路径转义陷阱。
+  const runner = (event: AgyHookEvent) => (
+    platform === "win32"
+      ? [...selfCmd, "hook-forward", "--engine", "agy", "--event", event, "--from-env"].map(quoteWinArg).join(" ")
+      : `./hook.sh ${event}`
+  );
   return {
     [AGY_BRIDGE_PLUGIN_NAME]: {
       SessionStart: [{ type: "command", command: runner("SessionStart"), timeout: 10 }],
@@ -70,9 +80,11 @@ export function buildAgyHookScriptSh(selfCmd: string[]): string {
 }
 
 export function buildAgyHookScriptCmd(selfCmd: string[]): string {
-  const fallback = selfCmd.map((p) => `"${p.replace(/"/g, '\\"')}"`).join(" ");
+  // Windows 批处理中 \" 并非转义而是字面量反斜杠+引号，会破坏带空格路径；改为去除非法引号后外层包裹双引号
+  const fallback = selfCmd.map((p) => `"${p.replace(/"/g, "")}"`).join(" ");
   return [
     "@echo off",
+    "chcp 65001 >nul",
     "set EVENT=%~1",
     'if "%CLAUDEDOCK_HOOK_URL%"=="" (',
     '  if "%EVENT%"=="PreToolUse" (',
@@ -129,7 +141,7 @@ export function ensureAgyBridgePlugin(opts: {
   const mcpConfigPath = join(dir, "mcp_config.json");
 
   writeIfChanged(pluginJsonPath, JSON.stringify({ name: AGY_BRIDGE_PLUGIN_NAME }, null, 2) + "\n");
-  writeIfChanged(hooksJsonPath, JSON.stringify(buildAgyHooksJson(platform), null, 2) + "\n");
+  writeIfChanged(hooksJsonPath, JSON.stringify(buildAgyHooksJson(platform, cmd), null, 2) + "\n");
   writeIfChanged(mcpConfigPath, JSON.stringify(buildAgyMcpConfig(cmd), null, 2) + "\n");
 
   if (platform === "win32") {

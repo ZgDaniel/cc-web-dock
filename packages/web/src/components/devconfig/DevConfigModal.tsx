@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { DevConfigSave, DevConfigView } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
+import { syncHostDevConfigPath } from "../../lib/slash-macros";
 import { store, useStore } from "../../state/store";
 import CfTab from "./CfTab";
 import GithubTab from "./GithubTab";
@@ -28,6 +29,7 @@ export default function DevConfigModal({
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [view, setView] = useState<DevConfigView | null>(null);
+  const [resolvedPath, setResolvedPath] = useState("");
   const [editingDraft, setEditingDraft] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -59,6 +61,12 @@ export default function DevConfigModal({
     const res = store.getSnapshot().devConfigResult;
     if (res && res.reqId === reqId) {
       setView(res.config);
+      if (res.path.trim()) {
+        setResolvedPath(res.path.trim());
+        if (!configPath.trim()) {
+          syncHostDevConfigPath(res.path);
+        }
+      }
     }
   }, [client, configPath]);
 
@@ -94,6 +102,12 @@ export default function DevConfigModal({
     const res = store.getSnapshot().devConfigResult;
     if (res && res.reqId === reqId) {
       setView(res.config);
+      if (res.path.trim()) {
+        setResolvedPath(res.path.trim());
+        if (!configPath.trim()) {
+          syncHostDevConfigPath(res.path);
+        }
+      }
     }
     showToast(okMsg);
     return true;
@@ -144,6 +158,11 @@ export default function DevConfigModal({
         </div>
 
         <div className="modal-body">
+          {resolvedPath && (
+            <div className="devcfg-path-bar muted" title={resolvedPath}>
+              当前文件：<code>{resolvedPath}</code>
+            </div>
+          )}
           {toast && <div className="devcfg-toast" role="status">✓ {toast}</div>}
           {error && <div className="err-text" style={{ marginBottom: 8 }}>{error}</div>}
 

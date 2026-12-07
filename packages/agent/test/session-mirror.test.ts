@@ -1,5 +1,14 @@
 import { test, expect } from "bun:test";
-import { ConsoleMirror, initialPtySize, isTerminalAutoReply } from "../src/session/console-mirror";
+import {
+  ConsoleMirror,
+  DISABLE_NEWLINE_AUTO_RETURN,
+  ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+  enableWindowsConsoleVt,
+  initialPtySize,
+  isTerminalAutoReply,
+  STD_OUTPUT_HANDLE,
+  type WinConsoleVtApi,
+} from "../src/session/console-mirror";
 import { Mirror9001Filter, stripDecset9001 } from "../src/session/mirror-filter";
 import type { PtyProcess } from "../src/session/pty";
 
@@ -111,4 +120,73 @@ test("initialPtySize 与自动应答判定", () => {
   expect(isTerminalAutoReply("\x1b]0;title\x07")).toBe(true);
   expect(isTerminalAutoReply("a")).toBe(false);
   expect(isTerminalAutoReply("\x1b[A")).toBe(false);
+});
+
+test("Windows 控制台 VT 防叠字模式：开启 0x0004|0x0008、失败回退 0x0004、幂等还原与 ConsoleMirror 生命周期", () => {
+  // 1. 非 win32 直接 no-op
+  expect(enableWindowsConsoleVt({ platform: "linux", api: null })).toBeNull();
+
+  // 2. 正常开启 ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN 并幂等恢复
+  const setCalls: number[] = [];
+  let handleArg = 0;
+  const apiOk: WinConsoleVtApi = {
+    getStdHandle: (n) => { handleArg = n; return 12345; },
+    getConsoleMode: () => 0x0003,
+    setConsoleMode: (_h, m) => { setCalls.push(m); return true; },
+  };
+  const restore = enableWindowsConsoleVt({ platform: "win32", api: apiOk });
+  expect(handleArg).toBe(STD_OUTPUT_HANDLE);
+  expect(restore).not.toBeNull();
+  expect(setCalls).toEqual([(0x0003 | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN) >>> 0]);
+  restore!();
+  restore!(); // 幂等，二次调用不重复写入
+  expect(setCalls).toEqual([
+    (0x0003 | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN) >>> 0,
+    0x0003,
+  ]);
+
+  // 3. 含 0x0008 失败时回退仅开启 0x0004
+  const fallbackCalls: number[] = [];
+  const apiFallback: WinConsoleVtApi = {
+    getStdHandle: () => 999,
+    getConsoleMode: () => 0x0001,
+    setConsoleMode: (_h, m) => {
+      fallbackCalls.push(m);
+      return (m & DISABLE_NEWLINE_AUTO_RETURN) === 0;
+    },
+  };
+  const restore2 = enableWindowsConsoleVt({ platform: "win32", api: apiFallback });
+  expect(restore2).not.toBeNull();
+  expect(fallbackCalls).toEqual([
+    (0x0001 | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN) >>> 0,
+    (0x0001 | ENABLE_VIRTUAL_TERMINAL_PROCESSING) >>> 0,
+  ]);
+  restore2!();
+  expect(fallbackCalls.at(-1)).toBe(0x0001);
+
+  // 4. INVALID_HANDLE_VALUE 返回 null
+  expect(enableWindowsConsoleVt({
+    platform: "win32",
+    api: { getStdHandle: () => -1, getConsoleMode: () => 0, setConsoleMode: () => true },
+  })).toBeNull();
+
+  // 5. ConsoleMirror start/stop 正确启停 VT 恢复回调
+  let enabledCount = 0;
+  let restoredCount = 0;
+  const pty = new FakePty();
+  const stdin = new FakeStdin();
+  const stdout = new FakeStdout();
+  const m = new ConsoleMirror({
+    pty, stdin: stdin as never, stdout: stdout as never,
+    enableWinConsoleVt: () => {
+      enabledCount++;
+      return () => { restoredCount++; };
+    },
+  });
+  m.start();
+  expect(enabledCount).toBe(1);
+  expect(restoredCount).toBe(0);
+  m.stop();
+  m.stop();
+  expect(restoredCount).toBe(1);
 });

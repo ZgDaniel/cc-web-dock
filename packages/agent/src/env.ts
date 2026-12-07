@@ -36,3 +36,11 @@ export function claudeCmdOverride(source: Record<string, string | undefined> = p
 export function agyCmdOverride(source: Record<string, string | undefined> = process.env): string[] | undefined {
   return getEnv(source).agyCmd;
 }
+
+/** 按大小写不敏感方式删除环境变量（兼容 Windows 环境变量键名大小写不敏感特性） */
+export function deleteEnvCaseInsensitive(env: Record<string, string | undefined>, names: readonly string[]): void {
+  const targets = new Set(names.map((n) => n.toUpperCase()));
+  for (const k of Object.keys(env)) {
+    if (targets.has(k.toUpperCase())) delete env[k];
+  }
+}

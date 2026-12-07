@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,9 +10,11 @@ import {
   maskApiKey,
   normalizeGeminiBaseUrl,
   prepareAgyProfileLaunch,
+  profileFilePath,
   resolveAgyBuiltinModel,
   saveStoredProfile,
   stripAgyApiKeyEnv,
+  writeAgyDefaultSettings,
   writeClaudeProfileSettings,
 } from "../src/profiles-store";
 
@@ -97,6 +99,7 @@ describe("profiles-store", () => {
     expect(builtinPlan.envPatch.GEMINI_API_KEY).toBe("sk-test-12345678");
     const cfg1 = JSON.parse(readFileSync(builtinPlan.settingsPath, "utf8"));
     expect(cfg1.modelProvider).toBe("gemini");
+    expect(cfg1.altScreenMode).toBe("default");
     expect(cfg1.customModelsConfig.customModels["carrox-main"]).toBeUndefined();
     expect(cfg1.customModelsConfig.customModels["carrox-sub"].modelName).toBe("my-fast-sub");
 
@@ -107,11 +110,57 @@ describe("profiles-store", () => {
     );
     expect(customPlan.modelArg).toBe("carrox-main");
     const cfg2 = JSON.parse(readFileSync(customPlan.settingsPath, "utf8"));
+    expect(cfg2.altScreenMode).toBe("default");
     expect(cfg2.customModelsConfig.customModels["carrox-main"].modelName).toBe("my-custom-gemini");
 
-    // OAuth 模式清理环境变量
-    const cleaned = stripAgyApiKeyEnv({ GEMINI_API_KEY: "x", GOOGLE_API_KEY: "y", GOOGLE_GEMINI_BASE_URL: "z", PATH: "/bin" });
+    // 3. OAuth 默认模式也写出 altScreenMode: "default"
+    const oauthRun = makeTmp("cd-agy-oauth-");
+    const oauthSettingsPath = writeAgyDefaultSettings(oauthRun);
+    const oauthCfg = JSON.parse(readFileSync(oauthSettingsPath, "utf8"));
+    expect(oauthCfg).toEqual({ altScreenMode: "default" });
+
+    // 4. OAuth 模式大小写不敏感清理环境变量（兼容 Windows）
+    const cleaned = stripAgyApiKeyEnv({
+      gemini_api_key: "x",
+      Google_Api_Key: "y",
+      GOOGLE_GEMINI_BASE_URL: "z",
+      PATH: "/bin",
+    });
     expect(cleaned).toEqual({ PATH: "/bin" });
+  });
+
+  test("case-only rename works safely on both case-sensitive and case-insensitive filesystems", () => {
+    const home = makeTmp("cd-prof-case-");
+    const r1 = saveStoredProfile(home, {
+      name: "MyRelay",
+      url: "https://relay.test",
+      key: "sk-case-secret-123456",
+      model: "claude-opus-4-6",
+      engine: "claude",
+    });
+    expect(r1.ok).toBe(true);
+
+    // 用硬链接模拟大小写不敏感文件系统（sourcePath 与 targetPath 指向同一 inode）
+    const oldPath = profileFilePath(home, "MyRelay");
+    const newPath = profileFilePath(home, "myrelay");
+    linkSync(oldPath, newPath);
+
+    const r2 = saveStoredProfile(home, {
+      name: "myrelay",
+      prevName: "MyRelay",
+      url: "https://relay-v2.test",
+      model: "claude-sonnet-4-6",
+      engine: "agy",
+    }, { platform: "win32" });
+    expect(r2.ok).toBe(true);
+    expect(existsSync(newPath)).toBe(true);
+    const loaded = loadStoredProfile(home, "myrelay");
+    expect(loaded.ok).toBe(true);
+    if (loaded.ok) {
+      expect(loaded.profile.url).toBe("https://relay-v2.test");
+      expect(loaded.profile.key).toBe("sk-case-secret-123456");
+      expect(loaded.profile.engine).toBe("agy");
+    }
   });
 
   test("writeClaudeProfileSettings writes isolated settings.json with subagent model", () => {

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { loadConfig, saveConfig, writeAccessUrl } from "../config";
 import { ensureIdentity, rotateIdentity, ensureLocal } from "../identity";
@@ -16,7 +17,7 @@ export interface MenuIO {
 
 export type MenuAction =
   | { action: "open"; index: number }
-  | { action: "add" } | { action: "inputPath" } | { action: "continueLast" }
+  | { action: "add" } | { action: "inputPath" } | { action: "continueLast" } | { action: "engine" }
   | { action: "hub" } | { action: "update" }
   | { action: "qr" } | { action: "rotate" } | { action: "autostart" }
   | { action: "doctor" } | { action: "channels" } | { action: "exit" } | { action: "noop"; raw: string };
@@ -34,6 +35,7 @@ export function parseMenuChoice(raw: string, workDirsCount: number): MenuAction 
     case "a": return { action: "add" };
     case "p": return { action: "inputPath" };
     case "c": return { action: "continueLast" };
+    case "e": return { action: "engine" };
     case "h": return { action: "hub" };
     case "u": return { action: "update" };
     case "q": return { action: "qr" };
@@ -137,11 +139,12 @@ export async function runMenu(deps: MenuDeps = {}): Promise<number> {
   const name = deviceName(cfg);
   const hubText = health ? (health.hub === "connected" ? "已连接" : health.hub === "error" ? "错误" : "连接中") : "未知";
   const printHeader = (link: string) => {
-    io.print(`Claude Dock ${APP_VERSION}  设备：${name}`);
+    const engineLabel = cfg.defaultEngine === "agy" ? "Antigravity (agy)" : "Claude Code";
+    io.print(`Claude Dock ${APP_VERSION}  设备：${name}  默认引擎：${engineLabel}`);
     io.print(`守护进程：${health ? `运行中（${health.pid ?? "?"}）` : "未运行"}  Hub：${hubText}`);
-    io.print(`访问链接：${link}（已保存到 state\\access-url.txt）`);
+    io.print(`访问链接：${link}（已保存到 ${join("state", "access-url.txt")}）`);
     cfg.workDirs.forEach((d, i) => io.print(`[${i + 1}] 打开会话：${d}`));
-    io.print("[a] 添加常用目录     [p] 输入路径打开（受 allowAnyDir 约束）   [c] 继续某目录上次会话   [u] 检查更新");
+    io.print("[a] 添加常用目录     [p] 输入路径打开（受 allowAnyDir 约束）   [c] 继续某目录上次会话   [e] 切换引擎   [u] 检查更新");
     io.print("[m] 绑定应用         [q] 显示二维码       [r] 更换访问链接     [h] 远程服务   [s] 开机自启   [d] 诊断   [x] 退出");
   };
   // 显示二维码：默认在控制台中临时换字体绘制，扫码后恢复字体、清屏并重新显示菜单（P17）
@@ -194,6 +197,12 @@ export async function runMenu(deps: MenuDeps = {}): Promise<number> {
             const r = await openSession(home, cwd, true);
             io.print(r.ok ? `已打开会话 ${r.sessionId ?? ""}` : `打开失败：${r.code ?? "unknown"} ${r.message ?? ""}`);
           }
+          break;
+        }
+        case "engine": {
+          cfg.defaultEngine = cfg.defaultEngine === "agy" ? "claude" : "agy";
+          saveConfig(home, cfg);
+          io.print(`默认引擎已切换为：${cfg.defaultEngine === "agy" ? "Antigravity (agy)" : "Claude Code"}`);
           break;
         }
         case "qr": await showQr(writeAccessUrl(home, loadConfig(home), ensureIdentity(home))); break;

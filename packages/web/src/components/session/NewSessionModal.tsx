@@ -3,6 +3,7 @@ import type { AgentEngine } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
 import { newSessionHint } from "../../lib/format";
+import { buildCandidateDirs, normalizePathKey } from "../../lib/path-utils";
 import { recordRecentDir, togglePinDir, useSessionMeta } from "../../lib/session-meta";
 import { confirmActiveLimitIfNeeded } from "../../lib/wake";
 import { useStore } from "../../state/store";
@@ -34,25 +35,19 @@ export default function NewSessionModal({
   const [busy, setBusy] = useState(false);
 
   const workDirs = state.device?.workDirs ?? [];
-  const dirList = useMemo(() => {
-    const ordered: Array<{ dir: string; tag?: "picked" | "pinned" | "recent" | "work" }> = [];
-    const seen = new Set<string>();
-    const add = (dir: string, tag: "picked" | "pinned" | "recent" | "work") => {
-      if (!dir || seen.has(dir)) return;
-      seen.add(dir);
-      ordered.push({ dir, tag });
-    };
-    const trimmed = cwd.trim();
-    const inKnown = Boolean(
-      trimmed
-      && (meta.pinnedDirs.includes(trimmed) || meta.recentDirs.includes(trimmed) || workDirs.includes(trimmed)),
-    );
-    if (trimmed && !inKnown) add(trimmed, "picked");
-    for (const d of meta.pinnedDirs) add(d, "pinned");
-    for (const d of meta.recentDirs) add(d, "recent");
-    for (const d of workDirs) add(d, "work");
-    return ordered;
-  }, [cwd, meta.pinnedDirs, meta.recentDirs, workDirs]);
+  const pinnedKeys = useMemo(() => {
+    const s = new Set<string>();
+    for (const d of meta.pinnedDirs) {
+      const k = normalizePathKey(d);
+      if (k) s.add(k);
+    }
+    return s;
+  }, [meta.pinnedDirs]);
+
+  const dirList = useMemo(
+    () => buildCandidateDirs({ cwd, pinnedDirs: meta.pinnedDirs, recentDirs: meta.recentDirs, workDirs }),
+    [cwd, meta.pinnedDirs, meta.recentDirs, workDirs],
+  );
 
   const validForEngine = useMemo(
     () => new Set(state.profiles.filter((p) => p.valid && (!p.engine || p.engine === engine)).map((p) => p.name)),
@@ -89,6 +84,7 @@ export default function NewSessionModal({
 
   const hint = newSessionHint(state.device);
   const trimmedCwd = cwd.trim();
+  const trimmedCwdKey = normalizePathKey(trimmedCwd);
 
   async function submit() {
     const dir = cwd.trim();
@@ -175,11 +171,11 @@ export default function NewSessionModal({
 
             {dirList.length > 0 && (
               <div className="dir-picker">
-                {dirList.map(({ dir, tag }) => {
-                  const pinned = meta.pinnedDirs.includes(dir);
-                  const selected = trimmedCwd === dir;
+                {dirList.map(({ dir, key, tag }) => {
+                  const pinned = pinnedKeys.has(key);
+                  const selected = Boolean(trimmedCwdKey && trimmedCwdKey === key);
                   return (
-                    <div key={dir} className={selected ? "dir-option selected" : "dir-option"}>
+                    <div key={key} className={selected ? "dir-option selected" : "dir-option"}>
                       <button
                         type="button"
                         className="dir-option-main"

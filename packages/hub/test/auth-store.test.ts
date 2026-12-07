@@ -1,7 +1,7 @@
 import { test, expect, afterAll } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { AuthStore, sha256HexSync } from "../src/auth-store";
+import { AuthStore, renameAuthFileWithRetry, sha256HexSync } from "../src/auth-store";
 
 const root = join(import.meta.dir, "..", "..", "..", ".tmp", `test-${crypto.randomUUID()}`);
 const dir = join(root, "data");
@@ -50,4 +50,35 @@ test("同一哈希不能属于两个设备；重启后一致；只允许字段",
     expect(Object.keys(rec).sort()).toEqual(["accessTokenHash", "deviceKeyHash", "name", "updatedAt"]);
   }
   expect(existsSync(join(dir, "auth.json.tmp"))).toBe(false);
+});
+
+test("renameAuthFileWithRetry 遇 Windows 锁错误码自动退避重试，非锁错误立即抛出", () => {
+  const sleeps: number[] = [];
+  const errs = ["EPERM", "EBUSY", "EACCES"];
+  let calls = 0;
+  const retries = renameAuthFileWithRetry("auth.tmp", "auth.json", {
+    renameFn: () => {
+      const code = errs[calls++];
+      if (code) {
+        const e = new Error(code) as NodeJS.ErrnoException;
+        e.code = code;
+        throw e;
+      }
+    },
+    sleepFn: (ms) => sleeps.push(ms),
+  });
+  expect(retries).toBe(3);
+  expect(sleeps).toEqual([25, 50, 75]);
+
+  let otherCalls = 0;
+  expect(() => renameAuthFileWithRetry("a", "b", {
+    renameFn: () => {
+      otherCalls++;
+      const e = new Error("ENOENT") as NodeJS.ErrnoException;
+      e.code = "ENOENT";
+      throw e;
+    },
+    sleepFn: () => undefined,
+  })).toThrow("ENOENT");
+  expect(otherCalls).toBe(1);
 });

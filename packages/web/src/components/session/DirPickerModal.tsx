@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FileEntry, FileRoot } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { fetchFileList, fetchFileRoots } from "../../lib/file-transfer";
-
-function isSameOrInsidePath(cur: string, root: string): boolean {
-  const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
-  const c = norm(cur);
-  const r = norm(root);
-  if (!c || !r) return false;
-  return c === r || c.startsWith(`${r}/`) || c.startsWith(`${r}\\`);
-}
+import {
+  findActiveRootId,
+  isWindowsDriveRoot,
+  normalizeJumpPath,
+  normalizePathKey,
+  shortDirLabel,
+} from "../../lib/path-utils";
+import { useStore } from "../../state/store";
 
 export default function DirPickerModal({
   client,
@@ -22,7 +22,10 @@ export default function DirPickerModal({
   onSelect: (path: string) => void;
   onClose: () => void;
 }) {
+  const storeState = useStore();
   const [roots, setRoots] = useState<FileRoot[]>([]);
+  const [allowAnyDir, setAllowAnyDir] = useState<boolean>(() => Boolean(storeState.device?.allowAnyDir));
+  const [customPath, setCustomPath] = useState("");
   const [curPath, setCurPath] = useState("");
   const [parentPath, setParentPath] = useState<string | null>(null);
   const [entries, setEntries] = useState<FileEntry[]>([]);
@@ -50,7 +53,7 @@ export default function DirPickerModal({
       return true;
     } catch (e) {
       setLoading(false);
-      setNote(e instanceof Error ? e.message : String(e));
+      setNote(e instanceof Error ? e.message : String(e) || "无法打开该目录，请检查路径是否存在或具有访问权限");
       return false;
     }
   }, [client]);
@@ -60,7 +63,16 @@ export default function DirPickerModal({
     setNote(null);
     try {
       const rootsRes = await fetchFileRoots(client);
-      const workRoots = rootsRes.roots.filter((r) => r.kind !== "uploads" && r.kind !== "artifact_dir");
+      setAllowAnyDir(rootsRes.allowAnyDir);
+      const seenKeys = new Set<string>();
+      const workRoots: FileRoot[] = [];
+      for (const r of rootsRes.roots) {
+        if (r.kind === "uploads" || r.kind === "artifact_dir") continue;
+        const key = normalizePathKey(r.path);
+        if (!key || seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        workRoots.push(r);
+      }
       setRoots(workRoots);
       const prefer = initPathRef.current;
       if (prefer) {
@@ -93,12 +105,31 @@ export default function DirPickerModal({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
+  const { dirRoots, driveRoots } = useMemo(() => {
+    const dirsOnly: FileRoot[] = [];
+    const drivesOnly: FileRoot[] = [];
+    for (const r of roots) {
+      if (isWindowsDriveRoot(r.path)) drivesOnly.push(r);
+      else dirsOnly.push(r);
+    }
+    drivesOnly.sort((a, b) => shortDirLabel(a.path).localeCompare(shortDirLabel(b.path)));
+    return { dirRoots: dirsOnly, driveRoots: drivesOnly };
+  }, [roots]);
+
+  const activeRootId = useMemo(() => findActiveRootId(curPath, roots), [curPath, roots]);
+
   const dirs = useMemo(() => entries.filter((e) => e.isDir), [entries]);
   const filteredDirs = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return dirs;
     return dirs.filter((d) => d.name.toLowerCase().includes(q));
   }, [dirs, filter]);
+
+  async function handleJump() {
+    const target = normalizeJumpPath(customPath);
+    if (!target || loading) return;
+    await loadDir(target);
+  }
 
   return (
     <div className="modal-backdrop dir-browser-backdrop" onClick={onClose}>
@@ -124,21 +155,73 @@ export default function DirPickerModal({
         </div>
 
         <div className="dir-browser-body">
-          {roots.length > 0 && (
+          {dirRoots.length > 0 && (
             <div className="root-chips">
-              {roots.map((r) => {
-                const active = isSameOrInsidePath(curPath, r.path);
+              {dirRoots.map((r) => {
+                const active = r.id === activeRootId;
+                const label = r.label.trim() || shortDirLabel(r.path);
                 return (
                   <button
                     key={r.id}
                     type="button"
                     className={active ? "btn btn-primary root-chip" : "btn root-chip"}
+                    title={r.path}
                     onClick={() => void loadDir(r.path)}
                   >
-                    {r.label}
+                    {label}
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {driveRoots.length > 0 && (
+            <div className="root-chips drive-chips" aria-label="Windows 逻辑磁盘">
+              <span className="muted drive-chips-label">磁盘</span>
+              {driveRoots.map((r) => {
+                const active = r.id === activeRootId;
+                const driveLabel = shortDirLabel(r.path);
+                const tooltip = r.label.trim() && r.label.trim() !== driveLabel
+                  ? `${r.label.trim()} (${driveLabel})`
+                  : driveLabel;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className={active ? "btn btn-primary root-chip root-chip-drive" : "btn root-chip root-chip-drive"}
+                    title={tooltip}
+                    onClick={() => void loadDir(r.path)}
+                  >
+                    {driveLabel}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {allowAnyDir && (
+            <div className="row path-jump-row dir-browser-jump-row">
+              <input
+                className="text-input dir-browser-jump-input"
+                placeholder="输入绝对路径，如 D:\projects 或 /home/user/app"
+                aria-label="输入绝对路径跳转"
+                value={customPath}
+                onChange={(e) => setCustomPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleJump();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn mini-action"
+                disabled={loading || !customPath.trim()}
+                onClick={() => void handleJump()}
+              >
+                跳转
+              </button>
             </div>
           )}
 

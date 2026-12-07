@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionSummary } from "@claudedock/shared";
-import { WorkspaceStore } from "../src/daemon/workspace";
+import { normalizeDirKey, WorkspaceStore } from "../src/daemon/workspace";
 import { checkResumeAvailable, encodeClaudeProjectDir, findSessionTranscript } from "../src/session/resume-check";
 import { BlockEngine } from "../src/session/block-engine";
 import { BlockStore } from "../src/session/block-store";
@@ -86,6 +86,27 @@ describe("WorkspaceStore", () => {
     expect(closed).toEqual(["slot-work"]);
     ws.noteSessionRemoved("slot-work");
     expect(ws.snapshot().sessions["slot-work"]).toBeUndefined();
+  });
+
+  test("normalizeDirKey deduplicates Windows paths across slash styles, trailing slashes, and casing", () => {
+    expect(normalizeDirKey("C:/Work/Demo/", "win32")).toBe("c:\\work\\demo");
+    expect(normalizeDirKey("c:\\work\\demo\\", "win32")).toBe("c:\\work\\demo");
+    expect(normalizeDirKey("C:\\", "win32")).toBe("c:\\");
+    expect(normalizeDirKey("/home/demo/proj/", "linux")).toBe("/home/demo/proj");
+    expect(normalizeDirKey("/", "linux")).toBe("/");
+
+    const home = makeTmpDir("cd-ws-norm-");
+    const ws = new WorkspaceStore({ home });
+    ws.applyUpdate({ op: "dir.pin", dir: "D:\\Projects\\App\\", pinned: true });
+    ws.applyUpdate({ op: "dir.pin", dir: "d:/projects/app", pinned: true });
+    expect(ws.snapshot().pinnedDirs).toHaveLength(1);
+
+    ws.applyUpdate({ op: "dir.recent", dir: "D:\\Projects\\App\\" });
+    ws.applyUpdate({ op: "dir.recent", dir: "d:/projects/app" });
+    expect(ws.snapshot().recentDirs).toEqual(["d:/projects/app"]);
+
+    ws.applyUpdate({ op: "dir.pin", dir: "d:/projects/app", pinned: false });
+    expect(ws.snapshot().pinnedDirs).toEqual([]);
   });
 });
 

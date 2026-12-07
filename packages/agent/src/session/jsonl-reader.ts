@@ -36,9 +36,10 @@ export class JsonlReader {
   private emittedThinking = new Set<string>();
   private emitted = new Map<string, string>();
   private commandCount = 0;
+  private agyFallbackSeq = 0;
   constructor(path: string) { this.path = path; }
   get currentOffset(): number { return this.offset; }
-  reset(): void { this.offset = 0; this.partial = Buffer.alloc(0); this.emitted.clear(); }
+  reset(): void { this.offset = 0; this.partial = Buffer.alloc(0); this.emitted.clear(); this.agyFallbackSeq = 0; }
 
   readNew(): JsonlReadResult {
     const out: JsonlReadResult = { assistantTexts: [], commands: [], thinking: [], order: [] };
@@ -77,12 +78,12 @@ export class JsonlReader {
       let obj: unknown;
       try { obj = JSON.parse(t); } catch { this.parseErrors++; continue; }
       if (!isRec(obj)) continue;
-      if (obj.type === "summary" && typeof obj.summary === "string" && obj.summary.trim()) {
+      if ((obj.type === "summary" || obj.type === "SUMMARY") && typeof obj.summary === "string" && obj.summary.trim()) {
         this.sessionSummary = obj.summary.trim();
         continue;
       }
-      if (obj.type === "custom-title" && typeof obj.customTitle === "string" && obj.customTitle.trim()) {
-        this.sessionSummary = obj.customTitle.trim();
+      if ((obj.type === "custom-title" || obj.type === "CONVERSATION_TITLE") && typeof (obj.customTitle ?? obj.title) === "string" && String(obj.customTitle ?? obj.title).trim()) {
+        this.sessionSummary = String(obj.customTitle ?? obj.title).trim();
         continue;
       }
       if (obj.isSidechain === true) continue;
@@ -123,23 +124,35 @@ export class JsonlReader {
         out.assistantTexts.push({ messageId: mid, text: full });
       } else if (obj.type === "PLANNER_RESPONSE") {
         // Antigravity CLI (agy) transcript_full.jsonl / transcript.jsonl 格式
-        if (typeof obj.model === "string" && obj.model.trim()) this.lastModel = obj.model.trim();
-        const inp = typeof obj.input_tokens === "number" ? obj.input_tokens : 0;
-        const cr = typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens : 0;
+        const modelStr = typeof obj.model === "string" ? obj.model : (typeof obj.modelName === "string" ? obj.modelName : "");
+        if (modelStr.trim()) this.lastModel = modelStr.trim();
+        const usageRec = isRec(obj.usage) ? obj.usage : null;
+        const inp = typeof obj.input_tokens === "number" ? obj.input_tokens
+          : (typeof obj.inputTokens === "number" ? obj.inputTokens
+            : (usageRec && typeof usageRec.input_tokens === "number" ? usageRec.input_tokens
+              : (usageRec && typeof usageRec.inputTokens === "number" ? usageRec.inputTokens : 0)));
+        const cr = typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens
+          : (typeof obj.cacheReadTokens === "number" ? obj.cacheReadTokens
+            : (usageRec && typeof usageRec.cache_read_tokens === "number" ? usageRec.cache_read_tokens
+              : (usageRec && typeof usageRec.cacheReadTokens === "number" ? usageRec.cacheReadTokens : 0)));
         const total = inp + cr;
         if (total > 0) this.lastContextTokens = total;
-        const stepIdx = typeof obj.step_index === "number" ? obj.step_index : this.offset;
+        const stepIdx = typeof obj.step_index === "number"
+          ? obj.step_index
+          : (typeof obj.stepIdx === "number" ? obj.stepIdx : ++this.agyFallbackSeq);
         const mid = `agy-step-${stepIdx}`;
-        if (typeof obj.thinking === "string" && obj.thinking.trim()) {
+        const rawThinking = typeof obj.thinking === "string" ? obj.thinking : (typeof obj.thought === "string" ? obj.thought : "");
+        if (rawThinking.trim()) {
           const key = `${mid}:thinking`;
           if (!this.emittedThinking.has(key)) {
             this.emittedThinking.add(key);
             out.order.push({ kind: "thinking", index: out.thinking.length });
-            out.thinking.push({ key, messageId: mid, text: obj.thinking.trim() });
+            out.thinking.push({ key, messageId: mid, text: rawThinking.trim() });
           }
         }
-        if (typeof obj.content === "string" && obj.content.trim()) {
-          const text = obj.content;
+        const rawContent = typeof obj.content === "string" ? obj.content : (typeof obj.response === "string" ? obj.response : "");
+        if (rawContent.trim()) {
+          const text = rawContent;
           const prev = this.emitted.get(mid);
           if (prev !== text) {
             this.emitted.set(mid, text);
@@ -171,12 +184,12 @@ export class JsonlReader {
       const t = line.trim(); if (!t) continue;
       let obj: unknown; try { obj = JSON.parse(t); } catch { continue; }
       if (!isRec(obj)) continue;
-      if (obj.type === "summary" && typeof obj.summary === "string" && obj.summary.trim()) {
+      if ((obj.type === "summary" || obj.type === "SUMMARY") && typeof obj.summary === "string" && obj.summary.trim()) {
         this.sessionSummary = obj.summary.trim();
         continue;
       }
-      if (obj.type === "custom-title" && typeof obj.customTitle === "string" && obj.customTitle.trim()) {
-        this.sessionSummary = obj.customTitle.trim();
+      if ((obj.type === "custom-title" || obj.type === "CONVERSATION_TITLE") && typeof (obj.customTitle ?? obj.title) === "string" && String(obj.customTitle ?? obj.title).trim()) {
+        this.sessionSummary = String(obj.customTitle ?? obj.title).trim();
         continue;
       }
       if (obj.isSidechain === true) continue;
@@ -198,18 +211,29 @@ export class JsonlReader {
         if (mid) seenMsg.add(mid);
         items.push({ kind: "assistant", text: txt, ...(mid ? { messageId: mid } : {}) });
       } else if (obj.type === "PLANNER_RESPONSE") {
-        if (typeof obj.model === "string" && obj.model.trim()) this.lastModel = obj.model.trim();
-        const inp = typeof obj.input_tokens === "number" ? obj.input_tokens : 0;
-        const cr = typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens : 0;
+        const modelStr = typeof obj.model === "string" ? obj.model : (typeof obj.modelName === "string" ? obj.modelName : "");
+        if (modelStr.trim()) this.lastModel = modelStr.trim();
+        const usageRec = isRec(obj.usage) ? obj.usage : null;
+        const inp = typeof obj.input_tokens === "number" ? obj.input_tokens
+          : (typeof obj.inputTokens === "number" ? obj.inputTokens
+            : (usageRec && typeof usageRec.input_tokens === "number" ? usageRec.input_tokens
+              : (usageRec && typeof usageRec.inputTokens === "number" ? usageRec.inputTokens : 0)));
+        const cr = typeof obj.cache_read_tokens === "number" ? obj.cache_read_tokens
+          : (typeof obj.cacheReadTokens === "number" ? obj.cacheReadTokens
+            : (usageRec && typeof usageRec.cache_read_tokens === "number" ? usageRec.cache_read_tokens
+              : (usageRec && typeof usageRec.cacheReadTokens === "number" ? usageRec.cacheReadTokens : 0)));
         const total = inp + cr;
         if (total > 0) this.lastContextTokens = total;
-        const stepIdx = typeof obj.step_index === "number" ? obj.step_index : items.length;
+        const stepIdx = typeof obj.step_index === "number"
+          ? obj.step_index
+          : (typeof obj.stepIdx === "number" ? obj.stepIdx : items.length);
         const mid = `agy-step-${stepIdx}`;
-        const txt = typeof obj.content === "string" ? obj.content.trim() : "";
+        const rawContent = typeof obj.content === "string" ? obj.content : (typeof obj.response === "string" ? obj.response : "");
+        const txt = rawContent.trim();
         if (!txt || seenMsg.has(mid)) continue;
         seenMsg.add(mid);
         items.push({ kind: "assistant", text: txt, messageId: mid });
-      } else if (obj.type === "USER_INPUT" && obj.source === "USER_EXPLICIT") {
+      } else if (obj.type === "USER_INPUT" && (!obj.source || obj.source === "USER_EXPLICIT")) {
         const rawContent = typeof obj.content === "string" ? obj.content : "";
         const s = extractAgyUserText(rawContent);
         if (!s) continue;

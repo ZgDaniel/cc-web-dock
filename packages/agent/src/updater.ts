@@ -21,9 +21,10 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { compareSemver, DEFAULT_UPDATE_REPO, isNewerVersion } from "@claudedock/shared";
 import { unzipSync } from "fflate";
+import { renameWithRetrySync } from "./atomic-write";
 import { isHubConfigured, loadConfig, type DockConfig } from "./config";
 import { autostartStatus } from "./daemon/autostart";
-import { ensureDaemon, spawnDetachedCommand, stopDaemon } from "./daemon/daemon";
+import { spawnDetachedCommand, stopDaemon } from "./daemon/daemon";
 import { probeDaemon } from "./daemon/local-server";
 import { log } from "./log";
 import { APP_VERSION } from "./main-shared";
@@ -107,6 +108,10 @@ export interface FinishUpdateSpawnArgs {
   home: string;
   oldPid: number;
   serviceManaged: boolean;
+  platform?: NodeJS.Platform;
+  coreDir?: string;
+  backupDir?: string;
+  files?: string[];
 }
 
 export interface ApplyCoreUpdateResult {
@@ -137,6 +142,10 @@ export interface UpdateDeps {
   now?: () => number;
   /** 覆盖待替换的目标二进制路径（测试或特殊部署用） */
   targetBinaryPath?: string;
+  /** 测试用：覆盖 process.execPath 以验证单文件二进制路径推导 */
+  execPath?: string;
+  /** 测试用：注入 rename 实现以模拟中途替换失败 */
+  renameSyncFn?: (src: string, dest: string) => void;
   /** 指示当前正在运行中的 daemon 进程内部执行（启用 detached __finish-update 交接） */
   inDaemon?: boolean;
   /** inDaemon 模式下推送 restarting 后等待 E2EE 帧刷出的延迟（默认 150ms） */
@@ -588,6 +597,86 @@ export function defaultSmokeTest(binPath: string, timeoutMs = SMOKE_TIMEOUT_MS):
   }
 }
 
+function sameWindowsVolume(a: string, b: string): boolean {
+  const ma = /^([a-z]:)[\\/]/i.exec(resolve(a));
+  const mb = /^([a-z]:)[\\/]/i.exec(resolve(b));
+  if (!ma || !mb) return true;
+  return ma[1]!.toLowerCase() === mb[1]!.toLowerCase();
+}
+
+/** 清理超过 1 小时的残留 Windows 更新暂存目录（.update-stage-*） */
+export function cleanupStaleStageDirs(coreDir: string, nowMs = Date.now()): void {
+  if (!existsSync(coreDir)) return;
+  const cutoff = nowMs - 3600 * 1000;
+  let entries: string[] = [];
+  try { entries = readdirSync(coreDir); } catch { return; }
+  for (const name of entries) {
+    if (!name.startsWith(".update-stage-")) continue;
+    const full = join(coreDir, name);
+    try {
+      if (statSync(full).mtimeMs < cutoff) rmSync(full, { recursive: true, force: true });
+    } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Windows 多文件全量回滚：
+ * 先将 coreDir 中已落盘/运行中的新版文件同卷移出到 backupDir/failed-<ts>/（兼容运行中 exe/dll），
+ * 再将 backupDir 中的旧版文件全部还原回 coreDir，最后尽力清理 failed-<ts>/。
+ */
+export function rollbackWindowsFiles(
+  coreDir: string,
+  backupDir: string,
+  files: string[],
+  ts: string = Date.now().toString(36),
+  renameFn: (src: string, dest: string) => unknown = (s, d) => renameWithRetrySync(s, d),
+): boolean {
+  if (!existsSync(backupDir)) return false;
+  const targetNames = files.length > 0
+    ? [...new Set(files)]
+    : (() => {
+        try {
+          return readdirSync(backupDir).filter((n) => !n.startsWith("failed-"));
+        } catch {
+          return [];
+        }
+      })();
+  if (targetNames.length === 0) return false;
+  const failedDir = join(backupDir, `failed-${ts}`);
+  let failedDirReady = false;
+  let restoredAny = false;
+  let allOk = true;
+
+  for (const name of targetNames) {
+    if (!name || name.includes("/") || name.includes("\\") || name === "." || name === "..") continue;
+    const dest = join(coreDir, name);
+    const bak = join(backupDir, name);
+    try {
+      if (existsSync(dest)) {
+        if (!failedDirReady) {
+          mkdirSync(failedDir, { recursive: true });
+          failedDirReady = true;
+        }
+        renameFn(dest, join(failedDir, name));
+      }
+      if (existsSync(bak)) {
+        renameFn(bak, dest);
+        restoredAny = true;
+      }
+    } catch (e) {
+      allOk = false;
+      log("error", "updater", "windows rollback file failed", {
+        file: name,
+        error: String((e as Error).message ?? e).slice(0, 160),
+      });
+    }
+  }
+  if (failedDirReady) {
+    try { rmSync(failedDir, { recursive: true, force: true }); } catch { /* 仍被进程句柄占用时由 24h 清理回收 */ }
+  }
+  return allOk && restoredAny;
+}
+
 function spawnDaemonAtPath(binaryPath: string, home: string): void {
   spawnDetachedCommand(binaryPath, ["daemon"], home);
 }
@@ -599,6 +688,10 @@ function defaultSpawnFinishUpdate(args: FinishUpdateSpawnArgs): void {
     "--home", args.home,
     "--old-pid", String(args.oldPid),
     ...(args.backup ? ["--backup", args.backup] : []),
+    ...(args.platform ? ["--platform", args.platform] : []),
+    ...(args.coreDir ? ["--core-dir", args.coreDir] : []),
+    ...(args.backupDir ? ["--backup-dir", args.backupDir] : []),
+    ...(args.files && args.files.length > 0 ? ["--files", args.files.join(",")] : []),
     ...(args.serviceManaged ? ["--service-managed"] : []),
   ];
   spawnDetachedCommand(args.helperExecPath, cliArgs, args.home);
@@ -636,6 +729,10 @@ export interface FinishUpdateOptions {
   home: string;
   oldPid?: number;
   serviceManaged?: boolean;
+  platform?: NodeJS.Platform;
+  coreDir?: string;
+  backupDir?: string;
+  files?: string[];
   probeTimeoutMs?: number;
   probeIntervalMs?: number;
   stopDaemonFn?: (home: string) => Promise<unknown>;
@@ -687,9 +784,11 @@ export async function runFinishUpdate(opts: FinishUpdateOptions): Promise<Finish
     }
   }
 
-  // 3. 等待 systemd 拉起新版，或手动拉起新版并做健康探测
+  // 3. 等待 systemd 拉起新版，或手动拉起新版并做健康探测（Windows 自启为登录快捷方式，不具备守护拉起能力，直接启动新版）
+  const isWin = opts.platform === "win32";
+  const effectiveServiceManaged = !isWin && Boolean(opts.serviceManaged);
   let healthy = false;
-  if (opts.serviceManaged) {
+  if (effectiveServiceManaged) {
     const systemdWait = Math.min(6000, Math.max(probeIntervalMs * 2, Math.floor(probeTimeoutMs / 2)));
     healthy = await pollDaemonHealthy(opts.home, probeFn, systemdWait, probeIntervalMs, sleepFn);
     if (!healthy) {
@@ -707,8 +806,21 @@ export async function runFinishUpdate(opts: FinishUpdateOptions): Promise<Finish
     return { ok: true, rolledBack: false };
   }
 
-  // 4. 新版健康探测失败：自动原子回滚并重启旧版守护进程
-  log("warn", "updater", "new daemon unhealthy, rolling back", { target: opts.target, backup: opts.backup ?? "" });
+  // 4. 新版健康探测失败：自动回滚并重启旧版守护进程
+  log("warn", "updater", "new daemon unhealthy, rolling back", {
+    target: opts.target,
+    backup: opts.backup ?? "",
+    backupDir: opts.backupDir ?? "",
+  });
+  if ((isWin || opts.backupDir) && opts.backupDir && existsSync(opts.backupDir)) {
+    const rollCoreDir = opts.coreDir || dirname(opts.target);
+    const rolled = rollbackWindowsFiles(rollCoreDir, opts.backupDir, opts.files ?? []);
+    if (!rolled) {
+      return { ok: false, rolledBack: false };
+    }
+    try { await startFn(opts.home); } catch { /* ignore */ }
+    return { ok: false, rolledBack: true };
+  }
   if (opts.backup && existsSync(opts.backup)) {
     try {
       renameSync(opts.backup, opts.target);
@@ -717,7 +829,7 @@ export async function runFinishUpdate(opts: FinishUpdateOptions): Promise<Finish
       log("error", "updater", "rollback rename failed", { error: String((e as Error).message ?? e).slice(0, 160) });
       return { ok: false, rolledBack: false };
     }
-    if (opts.serviceManaged) {
+    if (effectiveServiceManaged) {
       const recovered = await pollDaemonHealthy(opts.home, probeFn, Math.min(6000, probeTimeoutMs), probeIntervalMs, sleepFn);
       if (!recovered) {
         try { await startFn(opts.home); } catch { /* ignore */ }
@@ -790,6 +902,8 @@ export async function applyCoreUpdate(
   };
 
   const isPosix = (deps.platform ?? process.platform) !== "win32";
+  const execPath = deps.execPath ?? process.execPath;
+  const selfBin = canSelfUpdateBinary(execPath);
   let coreDir: string;
   let exeName: string;
   if (deps.targetBinaryPath) {
@@ -799,13 +913,13 @@ export async function applyCoreUpdate(
   } else if (info.lp) {
     coreDir = join(info.lp.root, "core");
     exeName = isPosix
-      ? (canSelfUpdateBinary() ? basename(process.execPath) : "claudedock")
+      ? (selfBin ? basename(execPath) : "claudedock")
       : (info.lp.product.exeName || "claudedock.exe");
   } else {
-    coreDir = isPosix && canSelfUpdateBinary() ? dirname(process.execPath) : home;
-    exeName = isPosix
-      ? (canSelfUpdateBinary() ? basename(process.execPath) : "claudedock")
-      : "claudedock.exe";
+    coreDir = selfBin ? dirname(execPath) : home;
+    exeName = selfBin
+      ? basename(execPath)
+      : (isPosix ? "claudedock" : "claudedock.exe");
   }
 
   const exeBytes = isPosix
@@ -816,7 +930,10 @@ export async function applyCoreUpdate(
   const openConsoleBytes = isPosix ? null : findEntry("OpenConsole.exe");
   const noticeBytes = findEntry("THIRD_PARTY_NOTICES.txt");
 
-  const backupBase = info.lp ? join(info.lp.root, "temp") : join(home, "state", "temp");
+  let backupBase = info.lp ? join(info.lp.root, "temp") : join(home, "state", "temp");
+  if (!isPosix && !sameWindowsVolume(coreDir, backupBase)) {
+    backupBase = join(coreDir, ".update-backups");
+  }
   cleanupOldCoreBackups(backupBase);
   const ts = now().toString(36);
   const backupDir = join(backupBase, `old-core-${targetVersion}-${ts}`);
@@ -980,29 +1097,160 @@ export async function applyCoreUpdate(
     };
   }
 
-  // Windows 热替换路径
-  deps.onProgress?.("installing", "正在停止后台守护进程并热替换核心…");
-  await (deps.stopDaemonFn ?? stopDaemon)(home);
-  // Windows 下允许把正在运行的 exe / dll 重命名移到备份目录，避免破坏已打开的会话窗口
-  for (const item of toSwap) {
-    const target = join(coreDir, item.name);
-    if (existsSync(target)) {
-      renameSync(target, join(backupDir, item.name));
+  // Windows 安全热替换路径：同卷暂存 → --version 冒烟预检 → 多文件事务替换与中途失败回滚 →
+  // inDaemon 走 detached __finish-update 防自杀交接 / CLI 走停旧启新健康探测 + 全量回滚
+  const targetExe = join(coreDir, exeName);
+  const stageDir = join(coreDir, `.update-stage-${ts}`);
+  cleanupStaleStageDirs(coreDir, now());
+  mkdirSync(stageDir, { recursive: true });
+
+  try {
+    for (const item of toSwap) {
+      writeFileSync(join(stageDir, item.name), item.data);
     }
+  } catch (e) {
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw new UpdateApplyError(`写入更新暂存目录失败：${String((e as Error).message ?? e)}`, { rolledBack: false, cause: e });
   }
-  for (const item of toSwap) {
-    writeFileSync(join(coreDir, item.name), item.data);
-    updatedFiles.push(item.name);
-    versionHashes.push({ name: item.name, sha256: sha256Hex(item.data) });
+
+  // 1. 冒烟预检（--version，5s 超时）：未通过直接删除暂存目录中止，绝不触碰现网文件与运行中守护进程
+  deps.onProgress?.("verifying", "正在对新版本执行冒烟预检（--version）…");
+  const smokeFn = deps.smokeTestFn ?? defaultSmokeTest;
+  const smoke = await smokeFn(join(stageDir, exeName), SMOKE_TIMEOUT_MS);
+  if (!smoke.ok) {
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw new UpdateApplyError(
+      `新版本冒烟预检失败（--version 异常）：${smoke.error || `exitCode=${String(smoke.exitCode)}`}`,
+      { rolledBack: false },
+    );
   }
+
+  // 2. 非 daemon 模式先请求停旧；inDaemon 模式严禁在进程内停自己，保持存活直至移交 __finish-update
+  if (deps.inDaemon) {
+    deps.onProgress?.("installing", "正在备份旧版并事务替换核心文件…");
+  } else {
+    deps.onProgress?.("installing", "正在停止后台守护进程并热替换核心…");
+    await (deps.stopDaemonFn ?? stopDaemon)(home);
+  }
+
+  const doRename = deps.renameSyncFn
+    ? (src: string, dest: string) => renameWithRetrySync(src, dest, { renameFn: deps.renameSyncFn! })
+    : (src: string, dest: string) => renameWithRetrySync(src, dest);
+
+  const movedToBackup: string[] = [];
+  const placedNew: string[] = [];
+  try {
+    // Windows 下允许把正在运行的 exe / dll 同卷重命名移到备份目录，不破坏已打开的会话窗口
+    for (const item of toSwap) {
+      const target = join(coreDir, item.name);
+      if (existsSync(target)) {
+        doRename(target, join(backupDir, item.name));
+        movedToBackup.push(item.name);
+      }
+    }
+    for (const item of toSwap) {
+      const staged = join(stageDir, item.name);
+      const target = join(coreDir, item.name);
+      doRename(staged, target);
+      placedNew.push(item.name);
+      updatedFiles.push(item.name);
+      versionHashes.push({ name: item.name, sha256: sha256Hex(item.data) });
+    }
+  } catch (e) {
+    const rollbackNames = [...new Set([...placedNew, ...movedToBackup])];
+    const rolled = rollbackWindowsFiles(coreDir, backupDir, rollbackNames, ts, doRename);
+    try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw new UpdateApplyError(
+      rolled
+        ? `热替换核心文件失败，已自动回滚到旧版本：${String((e as Error).message ?? e)}`
+        : `热替换核心文件失败：${String((e as Error).message ?? e)}`,
+      { rolledBack: rolled, cause: e },
+    );
+  }
+  try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* ignore */ }
+
   if (info.lp) {
-    writeFileSync(join(coreDir, "CORE_VERSION.txt"), buildCoreVersionFile(info.lp.product.id, targetVersion, versionHashes), "utf8");
+    const verDest = join(coreDir, "CORE_VERSION.txt");
+    if (existsSync(verDest)) {
+      try { copyFileSync(verDest, join(backupDir, "CORE_VERSION.txt")); } catch { /* ignore */ }
+    }
+    writeFileSync(verDest, buildCoreVersionFile(info.lp.product.id, targetVersion, versionHashes), "utf8");
     updatedFiles.push("CORE_VERSION.txt");
   }
 
-  deps.onProgress?.("restarting", "正在启动新版后台守护进程…");
-  try { await (deps.startDaemonFn ?? ensureDaemon)(home); } catch { /* 启动失败不影响文件落盘 */ }
-  return { updatedFiles, backupDir };
+  const swappedFiles = [...updatedFiles];
+  const backupExePath = existsSync(join(backupDir, exeName)) ? join(backupDir, exeName) : "";
+
+  // 3A. daemon 内部触发：推送 restarting 并交接至独立 detached __finish-update 恢复子进程
+  if (deps.inDaemon) {
+    deps.onProgress?.("restarting", "正在重启守护进程并验证新版本健康状态…");
+    const flushMs = deps.handoffFlushMs ?? 150;
+    if (flushMs > 0) await Bun.sleep(flushMs);
+    const spawnHelper = deps.spawnFinishUpdateFn ?? defaultSpawnFinishUpdate;
+    spawnHelper({
+      helperExecPath: targetExe,
+      target: targetExe,
+      backup: backupExePath,
+      backupDir,
+      coreDir,
+      files: swappedFiles,
+      platform: "win32",
+      home,
+      oldPid: process.pid,
+      serviceManaged: false,
+    });
+    return {
+      updatedFiles,
+      backupDir,
+      ...(backupExePath ? { backupPath: backupExePath } : {}),
+      handoffSpawned: true,
+    };
+  }
+
+  // 3B. 非 daemon（CLI / 菜单直接执行）：拉起新版并执行健康探测，失败立即全量回滚多文件并重拉旧版
+  deps.onProgress?.("restarting", "正在启动新版后台守护进程并验证健康状态…");
+  const probeFn = deps.probeDaemonFn ?? probeDaemon;
+  const probeTimeoutMs = deps.restartProbeTimeoutMs ?? DEFAULT_RESTART_PROBE_TIMEOUT_MS;
+  const probeIntervalMs = deps.restartProbeIntervalMs ?? DEFAULT_RESTART_PROBE_INTERVAL_MS;
+  const sleepFn = (ms: number) => Bun.sleep(ms);
+  let healthy = false;
+
+  if (deps.startDaemonFn) {
+    try {
+      const res = await deps.startDaemonFn(home);
+      if (res === false) {
+        healthy = false;
+      } else if (deps.probeDaemonFn) {
+        healthy = await pollDaemonHealthy(home, probeFn, probeTimeoutMs, probeIntervalMs, sleepFn);
+      } else {
+        healthy = true;
+      }
+    } catch {
+      healthy = false;
+    }
+  } else {
+    try { spawnDaemonAtPath(targetExe, home); } catch { /* ignore */ }
+    healthy = await pollDaemonHealthy(home, probeFn, probeTimeoutMs, probeIntervalMs, sleepFn);
+  }
+
+  if (!healthy) {
+    const rolled = rollbackWindowsFiles(coreDir, backupDir, swappedFiles, ts, doRename);
+    if (rolled) {
+      if (deps.startDaemonFn) {
+        try { await deps.startDaemonFn(home); } catch { /* ignore */ }
+      } else {
+        try { spawnDaemonAtPath(targetExe, home); } catch { /* ignore */ }
+      }
+      throw new UpdateApplyError("新版守护进程启动或健康探测失败，已自动回滚到旧版本", { rolledBack: true });
+    }
+    throw new UpdateApplyError("新版守护进程启动或健康探测失败", { rolledBack: false });
+  }
+
+  return {
+    updatedFiles,
+    backupDir,
+    ...(backupExePath ? { backupPath: backupExePath } : {}),
+  };
 }
 
 /** 下载并更新产品配置层（模板、product.json、文档、*.example），严格跳过所有用户实际配置文件 */

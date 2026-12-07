@@ -419,7 +419,7 @@ export default function GeneralTab({
               {confirmApplyOpen && canSelfUpdateAgent && (
                 <div className="update-confirm-bar">
                   <div className="update-confirm-text">
-                    确认升级本机 Agent？升级期间活跃对话不会中断，若启动失败将自动回滚
+                    确认升级本机 Agent？Windows 与 Linux 发行版均具备冒烟预检、备份与启动失败自动回滚保护，升级期间活跃对话不断线
                   </div>
                   <div className="update-confirm-actions">
                     <button
@@ -459,9 +459,10 @@ export default function GeneralTab({
                     <button
                       type="button"
                       className="btn mini-action"
+                      title="仅适用于 Linux Hub 服务端（bash），Windows 请勿在 PowerShell 中直接执行"
                       onClick={() => void handleCopyServerCmd()}
                     >
-                      {cmdCopied ? "已复制" : "复制服务端更新命令"}
+                      {cmdCopied ? "已复制" : "复制 Linux 服务端更新命令"}
                     </button>
                   )}
                   {safeReleaseUrl && (
@@ -474,6 +475,12 @@ export default function GeneralTab({
                       查看发布页
                     </a>
                   )}
+                </div>
+              )}
+
+              {showServerUpdateCmd && (
+                <div className="update-dev-hint">
+                  一键更新脚本适用于 Linux Hub 服务端（bash），请勿在 Windows PowerShell 中直接执行
                 </div>
               )}
             </div>

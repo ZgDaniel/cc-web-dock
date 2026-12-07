@@ -6,6 +6,47 @@ export interface ToolFormat { category: ToolCategory; title: string; mcpServer?:
 
 function isRec(v: unknown): v is Record<string, unknown> { return typeof v === "object" && v !== null && !Array.isArray(v); }
 function str(v: unknown): string | undefined { return typeof v === "string" ? v : undefined; }
+
+/**
+ * 解包 Antigravity (agy) 可能出现的多重 JSON 字符串编码参数：
+ * 兼容 `'{"command":"ls"}'`、双重引号字符串，以及 `{ args: '{"command":"ls"}' }` 包装形态。
+ */
+export function unwrapAgyArgs(raw: unknown): Record<string, unknown> {
+  let cur: unknown = raw;
+  for (let depth = 0; depth < 3; depth++) {
+    if (typeof cur === "string") {
+      const t = cur.trim();
+      if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith('"') && t.endsWith('"'))) {
+        try {
+          cur = JSON.parse(t);
+          continue;
+        } catch {
+          break;
+        }
+      }
+      break;
+    }
+    if (isRec(cur)) {
+      const rec = cur;
+      const keys = Object.keys(rec);
+      if (keys.length === 1 && (keys[0] === "args" || keys[0] === "input" || keys[0] === "arguments") && typeof rec[keys[0]!] === "string") {
+        const inner = (rec[keys[0]!] as string).trim();
+        if (inner.startsWith("{") && inner.endsWith("}")) {
+          try {
+            const parsed: unknown = JSON.parse(inner);
+            if (isRec(parsed)) {
+              cur = parsed;
+              continue;
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      return rec;
+    }
+    break;
+  }
+  return isRec(cur) ? cur : {};
+}
 function firstString(input: unknown): string | undefined {
   if (!isRec(input)) return undefined;
   for (const v of Object.values(input)) if (typeof v === "string" && v) return v;
@@ -64,7 +105,7 @@ function diffFor(name: string, input: Record<string, unknown>, cwd?: string): To
     }
     // Antigravity CLI (agy) 文件编辑工具
     if (name === "edit_file" || name === "replace_file_content") {
-      const p = str(input.Path) ?? str(input.TargetFile) ?? str(input.file_path) ?? "";
+      const p = str(input.Path) ?? str(input.TargetFile) ?? str(input.AbsolutePath) ?? str(input.file_path) ?? str(input.path) ?? "";
       if (Array.isArray(input.Edits) && input.Edits.length > 0) {
         return input.Edits.map((e) => {
           const r = isRec(e) ? e : {};
@@ -75,8 +116,22 @@ function diffFor(name: string, input: Record<string, unknown>, cwd?: string): To
       const a = str(input.Replacement) ?? str(input.ReplacementContent) ?? "";
       return [{ path: relPath(p, cwd), before: truncateBytes(b, 20480), after: truncateBytes(a, 20480) }];
     }
+    if (name === "multi_replace_file_content") {
+      const p = str(input.TargetFile) ?? str(input.Path) ?? str(input.AbsolutePath) ?? str(input.file_path) ?? str(input.path) ?? "";
+      const chunks = Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : [];
+      if (chunks.length > 0) {
+        return chunks.map((e) => {
+          const r = isRec(e) ? e : {};
+          return {
+            path: relPath(p, cwd),
+            before: truncateBytes(str(r.TargetContent) ?? str(r.Target) ?? "", 20480),
+            after: truncateBytes(str(r.ReplacementContent) ?? str(r.Replacement) ?? "", 20480),
+          };
+        });
+      }
+    }
     if (name === "write_file" || name === "write_to_file") {
-      const p = str(input.Path) ?? str(input.TargetFile) ?? str(input.file_path) ?? "";
+      const p = str(input.Path) ?? str(input.TargetFile) ?? str(input.AbsolutePath) ?? str(input.file_path) ?? str(input.path) ?? "";
       const a = str(input.Content) ?? str(input.CodeContent) ?? str(input.content) ?? "";
       return [{ path: relPath(p, cwd), before: "", after: truncateBytes(a, 20480) }];
     }
@@ -95,8 +150,8 @@ export function isSendFileToolName(name: string): boolean {
 
 export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): ToolFormat {
   const name = typeof nameRaw === "string" && nameRaw ? nameRaw : "unknown";
-  const input: Record<string, unknown> = isRec(inputRaw) ? inputRaw : {};
-  const inputPreview = makeInputPreview(inputRaw);
+  const input: Record<string, unknown> = unwrapAgyArgs(inputRaw);
+  const inputPreview = makeInputPreview(isRec(inputRaw) || Object.keys(input).length === 0 ? inputRaw : input);
   let category: ToolCategory = "other";
   let title = name;
   let mcpServer: string | undefined;
@@ -104,13 +159,15 @@ export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): T
     if (name === "AskUserQuestion" || name === "ask_question") {
       // P18-S5：提问与计划工具用易懂的标题（参数已在选择卡片中展示）
       const qs = Array.isArray(input.questions) ? input.questions : [];
-      const first = isRec(qs[0]) ? str(qs[0].question) : undefined;
+      const first = isRec(qs[0])
+        ? (str(qs[0].question) ?? str(qs[0].prompt) ?? str(qs[0].text))
+        : (str(input.question) ?? str(input.prompt) ?? str(input.text));
       title = first ? `提问：${truncateChars(first, 60)}${qs.length > 1 ? `（共 ${qs.length} 题）` : ""}` : "提问";
     } else if (name === "ExitPlanMode") {
       title = "提交计划，等待批准";
     } else if (name === "Bash" || name === "PowerShell" || name === "run_command") {
       category = "shell";
-      const cmdText = str(input.command) ?? str(input.CommandLine) ?? str(input.toolSummary) ?? "";
+      const cmdText = str(input.command) ?? str(input.CommandLine) ?? str(input.Command) ?? str(input.cmd) ?? str(input.toolSummary) ?? "";
       title = truncateChars(cmdText.split(/\r?\n/)[0] ?? "", 120) || name;
     } else if (["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "read_file", "write_file", "edit_file", "view_file", "write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name)) {
       category = "file";

@@ -1,4 +1,5 @@
 import type { Block, Phase, SessionState, SessionSummary } from "@claudedock/shared";
+import { shortDirLabel } from "./path-utils";
 
 export const PHASE_LABEL: Record<Phase, string> = {
   starting: "启动中", idle: "空闲", thinking: "思考中", tool: "执行工具",
@@ -168,11 +169,9 @@ export function sessionDisplayTopic(summary: SessionSummary | undefined, blocks?
   return null;
 }
 
-/** 提取目录末段名 */
+/** 提取目录末段名（Windows 盘符根如 C:\ 原样保留，绝不返回空字符串） */
 export function dirShortName(cwd: string | undefined): string {
-  if (!cwd) return "";
-  const parts = cwd.replace(/[\\/]+$/, "").split(/[\\/]/);
-  return parts[parts.length - 1] || cwd;
+  return shortDirLabel(cwd);
 }
 
 /** 提取 URL 主机名用于紧凑展示 */

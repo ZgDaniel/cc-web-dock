@@ -1,17 +1,20 @@
-import { basename } from "node:path";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import type { AgentEngine, BrowserMsg, SessionState, SessionSummary } from "@claudedock/shared";
 import { resolveAgy } from "../agy-path";
 import { resolveClaude } from "../claude-path";
 import { loadConfig, type DockConfig } from "../config";
 import { ensureDaemon } from "../daemon/daemon";
+import { deleteEnvCaseInsensitive } from "../env";
 import { ensureLocal } from "../identity";
 import { initLog, log } from "../log";
 import { homeDir, runDir } from "../paths";
 import { loadProduct } from "../product";
 import { clearProxyEnv, profileArgs, readProfile, stripModelSettingsArgs, writeSessionSettings } from "../profile";
-import { loadStoredProfile, prepareAgyProfileLaunch, stripAgyApiKeyEnv, writeClaudeProfileSettings } from "../profiles-store";
+import { loadStoredProfile, prepareAgyProfileLaunch, stripAgyApiKeyEnv, writeAgyDefaultSettings, writeClaudeProfileSettings } from "../profiles-store";
 import { selfCommand } from "../self-command";
 import { AgyHookAdapter } from "./agy-adapter";
+import { AgyDecisionBridge } from "./agy-decisions";
 import { ensureAgyBridgePlugin } from "./agy-plugin";
 import { ConsoleMirror, initialPtySize, type MirrorStdout } from "./console-mirror";
 import { InputHandler, keySequence } from "./input";
@@ -111,13 +114,19 @@ export const NESTED_ENV = [
   "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
   "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH",
   "CLAUDE_PID", "CLAUDE_EFFORT",
+  "ANTIGRAVITY_CONVERSATION_ID", "AGY_SESSION_ID",
 ] as const;
-/** 删除嵌套启动变量后合并 config.env */
+/** 删除嵌套启动变量（大小写不敏感，兼容 Windows）后合并 config.env */
 export function buildClaudeEnv(base: Record<string, string | undefined>, configEnv: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) if (v !== undefined) env[k] = v;
-  for (const k of NESTED_ENV) delete env[k];
+  deleteEnvCaseInsensitive(env, NESTED_ENV);
   return { ...env, ...configEnv };
+}
+
+/** 信任目录弹窗移动高亮所用方向键：agy 选项顺序为 Yes 在上 / No 在下，与 Claude 相反 */
+export function trustOptionArrowKey(yes: boolean, engine: AgentEngine): "up" | "down" {
+  return engine === "agy" ? (yes ? "up" : "down") : (yes ? "down" : "up");
 }
 
 export function sessionTitle(cwd: string, sessionId: string): string {
@@ -184,6 +193,7 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
   let inputHandler: InputHandler | null = null;
   let terminalRef: TerminalView | null = null;
   let screenRef: ScreenModel | null = null;
+  let agyDecisions: AgyDecisionBridge | null = null;
 
   const blockStore = new BlockStore();
   let linkRef: DaemonLink | null = null;
@@ -473,8 +483,14 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
           const translated = agyAdapter.translate(rec.event, rb);
           for (const ev of translated) {
             engine.handleEvent(ev.event, ev.body, rec.receivedAt);
-            if (ev.event === "PostToolUse" || ev.event === "PostToolUseFailure" || ev.event === "PermissionDenied") decisions.notifyToolEvent(ev.event, ev.body);
-            else if (ev.event === "UserPromptSubmit" || ev.event === "Stop" || ev.event === "SubagentStop") decisions.notifySessionSignal(ev.event, ev.body);
+            if (ev.event === "PreToolUse") agyDecisions?.handlePreToolUse(ev.body);
+            else if (ev.event === "PostToolUse" || ev.event === "PostToolUseFailure" || ev.event === "PermissionDenied") {
+              decisions.notifyToolEvent(ev.event, ev.body);
+              agyDecisions?.handlePostToolUse(ev.body);
+            } else if (ev.event === "UserPromptSubmit" || ev.event === "Stop" || ev.event === "SubagentStop") {
+              decisions.notifySessionSignal(ev.event, ev.body);
+              agyDecisions?.handleSessionSignal(ev.event, ev.body);
+            }
           }
           if (!isSubagent && rec.event === "PreInvocation" && translated.length === 0 && engine.state.phase === "idle") {
             // 子代理/后台任务唤醒主会话（不重复插用户气泡，但恢复工作态）
@@ -528,13 +544,18 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       const loaded = loadStoredProfile(home, args.profile);
       if (!loaded.ok) throw new Error(loaded.message);
       const plan = prepareAgyProfileLaunch(runDir(args.hostId, home), loaded.profile, args.subModel);
-      for (const k of plan.envRemove) delete env[k];
+      deleteEnvCaseInsensitive(env, plan.envRemove);
       Object.assign(env, plan.envPatch);
       agyArgs = [...stripModelSettingsArgs(cfg.agyArgs), "--settings", plan.settingsPath, "--model", plan.modelArg];
       log("info", "session", "agy profile applied", { profile: loaded.profile.name, modelArg: plan.modelArg });
     } else {
-      // Google OAuth 官方登录模式：显式清理 Gemini API 覆盖环境变量，确保复用本机登录态
+      // Google OAuth 官方登录模式：显式清理 Gemini API 覆盖环境变量，确保复用本机登录态，
+      // 并通过隔离 settings 注入 altScreenMode: "default" 防止 Windows ConPTY 备用屏幕错乱
       env = stripAgyApiKeyEnv(env);
+      if (!cfg.agyArgs.some((a) => a === "--settings" || a.startsWith("--settings="))) {
+        const defaultSettingsPath = writeAgyDefaultSettings(runDir(args.hostId, home), join(homedir(), ".gemini", "settings.json"));
+        agyArgs = [...cfg.agyArgs, "--settings", defaultSettingsPath];
+      }
     }
     argv = buildAgyArgs({
       agyCmd: agy.cmd,
@@ -586,6 +607,14 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
   const pty: PtyProcess = spawnPty(argv, { cwd: args.cwd, env, cols: initSize.cols, rows: initSize.rows });
   const screen = new ScreenModel(initSize.cols, initSize.rows);
   screenRef = screen;
+  if (sessionEngine === "agy") {
+    agyDecisions = new AgyDecisionBridge({
+      decisions,
+      writePty: (d) => pty.write(d),
+      getApplicationCursorKeys: () => screenRef?.applicationCursorKeys ?? false,
+      onStateChange: () => sendSummaryThrottled(),
+    });
+  }
   inputHandler = new InputHandler({ write: (s) => pty.write(s), getApplicationCursorKeys: () => screenRef?.applicationCursorKeys ?? false });
   const terminal = new TerminalView({
     sessionId: args.hostId, screen,
@@ -633,11 +662,11 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       try { await screen.flush(); } catch { /* ignore */ }
       const t = screen.visibleText();
       if (!TRUST_PROMPT_RE.test(t)) return; // 对话框已不在
-      const onYes = /[❯>]\s*Yes, I trust/.test(t);
-      const onNo = /[❯>]\s*No, exit/.test(t);
+      const onYes = /[❯>●▸]\s*(?:1\.\s*)?Yes,\s*I\s*trust/i.test(t);
+      const onNo = /[❯>●▸]\s*(?:2\.\s*)?No,\s*exit/i.test(t);
       if ((yes && onYes) || (!yes && onNo)) { pty.write("\r"); return; }
       if (!onYes && !onNo && i > 0) break; // 看不出高亮在哪，不盲按回车
-      pty.write(keySequence(yes ? "down" : "up", screen.applicationCursorKeys));
+      pty.write(keySequence(trustOptionArrowKey(yes, sessionEngine), screen.applicationCursorKeys));
       await Bun.sleep(600);
     }
     engine.upsertExternal({ id: `n-trust-fail-${Date.now()}`, ts: Date.now(), kind: "notice", level: "warn", text: "无法自动完成信任目录的选择，请在终端面板或电脑窗口中操作" });
@@ -711,6 +740,7 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     phase = "ended";
     try { terminalRef?.dispose(); } catch { /* ignore */ }
     try { screenRef?.dispose(); } catch { /* ignore */ }
+    try { agyDecisions?.dispose(); } catch { /* ignore */ }
     try { decisions.dispose(); } catch { /* ignore */ }
     try { engine.dispose(); } catch { /* ignore */ }
     if (summaryTimer) { clearTimeout(summaryTimer); summaryTimer = null; }

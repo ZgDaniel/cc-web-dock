@@ -199,7 +199,7 @@ export default function SshTab({ view, saving, deviceOnline, onError, onCommit, 
             <label className="prof-label">私钥路径</label>
             <input
               className="text-input"
-              placeholder="~/.ssh/id_ed25519"
+              placeholder="~/.ssh/id_ed25519 或 C:\Users\user\.ssh\id_ed25519"
               value={draft.identityFile}
               onChange={(e) => setDraft({ ...draft, identityFile: e.target.value })}
             />

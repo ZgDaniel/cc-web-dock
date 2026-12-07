@@ -81,22 +81,40 @@ export function parseArgs(argv: string[]): { command: string; args: string[]; fl
   return { command, args, flags };
 }
 async function hookForward(flags: Record<string, string | boolean>): Promise<number> {
-  const url = typeof flags.url === "string" ? flags.url : "";
   const engine = typeof flags.engine === "string" ? flags.engine.trim().toLowerCase() : "claude";
   const event = typeof flags.event === "string" ? flags.event : "";
+  let url = typeof flags.url === "string" ? flags.url : "";
+  if (!url && flags["from-env"]) {
+    const envBase = process.env.CLAUDEDOCK_HOOK_URL?.trim() ?? "";
+    if (envBase) {
+      url = `${envBase.replace(/\/+$/, "")}/${event}`;
+    }
+  }
   const input = await new Response(Bun.stdin.stream()).text();
   if (!url) {
     if (engine === "agy") {
-      const { agyHookStdoutResponse } = await import("./session/agy-adapter");
-      process.stdout.write(agyHookStdoutResponse(event, "{}"));
+      // 未处于 claudedock 会话门控下：PreToolUse 返回 ask 遵循 CLI 自身策略，其余返回空对象，对日常 agy 零干扰
+      process.stdout.write(event === "PreToolUse" ? '{"decision":"ask"}' : "{}");
     } else {
       process.stdout.write("{}");
     }
     return 0;
   }
   try {
-    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: input });
-    const text = await r.text();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 8000);
+    let text = "{}";
+    try {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: input,
+        signal: ctl.signal,
+      });
+      text = await r.text();
+    } finally {
+      clearTimeout(timer);
+    }
     if (engine === "agy") {
       const { agyHookStdoutResponse } = await import("./session/agy-adapter");
       process.stdout.write(agyHookStdoutResponse(event, text));
@@ -198,6 +216,12 @@ export async function run(argv: string[]): Promise<number> {
     const oldPidRaw = typeof flags["old-pid"] === "string" ? Number.parseInt(flags["old-pid"], 10) : undefined;
     const oldPid = oldPidRaw && Number.isFinite(oldPidRaw) && oldPidRaw > 0 ? oldPidRaw : undefined;
     const serviceManaged = Boolean(flags["service-managed"]);
+    const rawPlatform = typeof flags.platform === "string" ? flags.platform.trim() : "";
+    const platform = rawPlatform ? (rawPlatform as NodeJS.Platform) : undefined;
+    const coreDir = typeof flags["core-dir"] === "string" ? flags["core-dir"] : undefined;
+    const backupDir = typeof flags["backup-dir"] === "string" ? flags["backup-dir"] : undefined;
+    const filesRaw = typeof flags.files === "string" ? flags.files : "";
+    const files = filesRaw ? filesRaw.split(",").map((x) => x.trim()).filter(Boolean) : undefined;
     if (!target) {
       console.error("__finish-update requires --target");
       return 2;
@@ -210,6 +234,10 @@ export async function run(argv: string[]): Promise<number> {
       home,
       ...(oldPid ? { oldPid } : {}),
       serviceManaged,
+      ...(platform ? { platform } : {}),
+      ...(coreDir ? { coreDir } : {}),
+      ...(backupDir ? { backupDir } : {}),
+      ...(files && files.length > 0 ? { files } : {}),
     });
     return res.ok ? 0 : 1;
   }

@@ -1827,8 +1827,11 @@ html[data-theme="dark"] .conn-banner { color: #fbbf24; }
 .file-busy-bar, .file-select-bar { padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--bg-secondary); display: flex; flex-direction: column; gap: 6px; }
 .file-select-bar { flex-direction: row; align-items: center; justify-content: space-between; }
 .file-note { padding: 6px 14px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
-.root-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.root-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .root-chip { min-height: 32px; padding: 3px 10px; font-size: 13px; }
+.drive-chips { gap: 5px; }
+.drive-chips-label { font-size: 12px; margin-right: 2px; flex: 0 0 auto; }
+.root-chip-drive { font-family: var(--font-mono); font-size: 12.5px; padding: 3px 9px; min-height: 30px; }
 .dir-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; padding: 6px 10px; border-radius: 10px; background: var(--bg-secondary); border: 1px solid var(--line); }
 .dir-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-family: var(--font-mono); }
 .file-list { display: flex; flex-direction: column; gap: 6px; }
@@ -2457,8 +2460,43 @@ html[data-theme="dark"] .conn-banner { color: #fbbf24; }
   padding: 10px 16px 12px;
 }
 .dir-browser-body > .root-chips,
+.dir-browser-body > .dir-browser-jump-row,
 .dir-browser-body > .dir-bar {
   flex: 0 0 auto;
+}
+.dir-browser-jump-row {
+  margin-bottom: 8px;
+}
+.dir-browser-jump-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+.macro-path-hint,
+.devcfg-path-bar {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.macro-path-hint {
+  margin-top: 6px;
+}
+.devcfg-path-bar {
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--line);
+}
+.macro-path-hint code,
+.devcfg-path-bar code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
 }
 .dir-browser-filter-row {
   flex: 0 0 auto;

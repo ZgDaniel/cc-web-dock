@@ -1,7 +1,35 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generateVAPIDKeys } from "web-push";
+
+const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const RENAME_MAX_TRIES = 20;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Windows 友好原子改名重试（避免杀软/文件句柄短暂占用导致 auth.json 落盘失败） */
+export function renameAuthFileWithRetry(
+  src: string,
+  dest: string,
+  opts: { maxTries?: number; renameFn?: (s: string, d: string) => void; sleepFn?: (ms: number) => void } = {},
+): number {
+  const maxTries = opts.maxTries ?? RENAME_MAX_TRIES;
+  const doRename = opts.renameFn ?? renameSync;
+  const doSleep = opts.sleepFn ?? sleepSync;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      doRename(src, dest);
+      return attempt - 1;
+    } catch (e) {
+      const code = (e as { code?: string }).code ?? "";
+      if (!RENAME_RETRY_CODES.has(code) || attempt >= maxTries) throw e;
+      doSleep(Math.min(25 * attempt, 200));
+    }
+  }
+}
 
 export function sha256HexSync(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -59,9 +87,14 @@ export class AuthStore {
 
   private persistSync(): void {
     mkdirSync(this.dataDir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
+    const tmp = `${this.file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf8");
-    renameSync(tmp, this.file);
+    try {
+      renameAuthFileWithRetry(tmp, this.file);
+    } catch (e) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw e;
+    }
   }
   private persist(): Promise<void> {
     this.writeChain = this.writeChain.then(() => this.persistSync());

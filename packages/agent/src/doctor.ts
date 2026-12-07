@@ -23,6 +23,7 @@ export interface DoctorDeps {
   probeDaemonFn?: (home: string) => Promise<boolean>;
   fetchFn?: typeof fetch;
   ptyCheckFn?: () => Promise<boolean>;
+  ptyBackendFn?: typeof ptyBackend;
   readSettingsFn?: () => Record<string, unknown> | null;
   findTerminalFn?: () => TerminalPick | null;
   platform?: NodeJS.Platform;
@@ -135,13 +136,15 @@ export async function runDoctor(home: string, deps: DoctorDeps = {}): Promise<Do
     add("Antigravity (agy)", defEngine !== "agy" && claudeOk, msg, defEngine !== "agy" && claudeOk);
   }
 
-  const ptyLabel = process.platform !== "win32"
-    ? "POSIX 伪终端（Bun.Terminal）"
-    : (ptyBackend() === "conpty" ? "随包新版 ConPTY" : "系统 ConPTY（未找到随包的 conpty.dll / OpenConsole.exe）");
+  const platform = deps.platform ?? process.platform;
+  // 必须先执行 ptySelfCheck() 触发首次 spawnPty 探测后端，再读取 ptyBackend()，否则 Windows 下误报「系统 ConPTY」
   const ptyOk = deps.ptyCheckFn ? await deps.ptyCheckFn() : await ptySelfCheck();
+  const backend = deps.ptyBackendFn ? deps.ptyBackendFn() : ptyBackend();
+  const ptyLabel = platform !== "win32"
+    ? "POSIX 伪终端（Bun.Terminal）"
+    : (backend === "conpty" ? "随包新版 ConPTY" : "系统 ConPTY（未找到随包的 conpty.dll / OpenConsole.exe）");
   add("伪终端", ptyOk, ptyOk ? `${ptyLabel} echo 自检通过` : "伪终端自检失败");
 
-  const platform = deps.platform ?? process.platform;
   const term = terminalCheckDetail(cfg?.launcher ?? "auto", deps.findTerminalFn ? deps.findTerminalFn() : (platform === "win32" ? findTerminal(whichExe) : null), platform);
   add(platform === "win32" ? "终端窗口" : "会话载体", true, term.detail, term.hint);
 

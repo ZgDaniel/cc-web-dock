@@ -14,12 +14,32 @@ export interface SlashMacro {
 }
 
 export interface SlashMacroConfig {
+  /** 用户自定义的凭据文件路径；留空表示跟随主机默认路径 */
   configPath: string;
+  /** 主机通过 devconfig.result 返回的真实默认路径（仅用于默认回显与宏展开兜底） */
+  hostDefaultPath?: string;
   macros: SlashMacro[];
 }
 
 const MACRO_STORAGE_KEY = "ccd.macros";
 export const DEFAULT_DEV_CONFIG_PATH = ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_DEV_CONFIG_PATH ?? "").trim();
+export const FALLBACK_DEV_CONFIG_PATH = "~/.config/cc-web-dock/dev.json";
+
+/**
+ * 解析当前生效的凭据文件路径（用于宏展开 `{{configPath}}`）：
+ * 优先级：用户自定义 configPath > 主机返回的真实默认路径 > 编译期 VITE_DEV_CONFIG_PATH > 跨平台兜底路径。
+ * 保证返回值永不为空字符串，且在不同操作系统主机间切换时优先使用当前在线主机返回的真实路径。
+ */
+export function resolveEffectiveConfigPath(
+  cfg?: Pick<SlashMacroConfig, "configPath" | "hostDefaultPath"> | null,
+): string {
+  const custom = cfg?.configPath?.trim();
+  if (custom) return custom;
+  const host = cfg?.hostDefaultPath?.trim();
+  if (host) return host;
+  if (DEFAULT_DEV_CONFIG_PATH) return DEFAULT_DEV_CONFIG_PATH;
+  return FALLBACK_DEV_CONFIG_PATH;
+}
 
 export const DEFAULT_BUILTIN_MACROS: SlashMacro[] = [
   {
@@ -83,7 +103,8 @@ export function normalizeMacroCmd(raw: string): string {
 
 function defaultState(): SlashMacroConfig {
   return {
-    configPath: DEFAULT_DEV_CONFIG_PATH,
+    configPath: "",
+    hostDefaultPath: "",
     macros: DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m })),
   };
 }
@@ -93,17 +114,16 @@ function loadMacros(): SlashMacroConfig {
     const raw = localStorage.getItem(MACRO_STORAGE_KEY);
     if (!raw) return defaultState();
     const parsed = JSON.parse(raw) as Partial<SlashMacroConfig>;
-    let configPath = typeof parsed.configPath === "string" && parsed.configPath.trim()
-      ? parsed.configPath.trim()
-      : DEFAULT_DEV_CONFIG_PATH;
+    let configPath = typeof parsed.configPath === "string" ? parsed.configPath.trim() : "";
     if (DEFAULT_DEV_CONFIG_PATH && configPath.endsWith("/cc-web/config/dev.json") && !DEFAULT_DEV_CONFIG_PATH.endsWith("/cc-web/config/dev.json")) {
       configPath = DEFAULT_DEV_CONFIG_PATH;
     }
+    const hostDefaultPath = typeof parsed.hostDefaultPath === "string" ? parsed.hostDefaultPath.trim() : "";
     const list = Array.isArray(parsed.macros)
       ? parsed.macros.filter((m): m is SlashMacro =>
         !!m && typeof m.id === "string" && typeof m.cmd === "string" && typeof m.template === "string")
       : DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m }));
-    return { configPath, macros: list };
+    return { configPath, hostDefaultPath, macros: list };
   } catch {
     return defaultState();
   }
@@ -118,6 +138,10 @@ function commit(next: SlashMacroConfig): void {
   for (const fn of listeners) fn();
 }
 
+export function getMacroConfigSnapshot(): SlashMacroConfig {
+  return state;
+}
+
 export function useMacroConfig(): SlashMacroConfig {
   return useSyncExternalStore(
     (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
@@ -126,8 +150,15 @@ export function useMacroConfig(): SlashMacroConfig {
 }
 
 export function setMacroConfigPath(path: string): void {
-  const trimmed = path.trim() || DEFAULT_DEV_CONFIG_PATH;
+  const trimmed = path.trim();
   commit({ ...state, configPath: trimmed });
+}
+
+/** 同步主机通过 devconfig.result 返回的真实默认路径（不覆盖用户已手动填写的自定义路径） */
+export function syncHostDevConfigPath(hostPath: string): void {
+  const trimmed = hostPath.trim();
+  if (!trimmed || state.hostDefaultPath === trimmed) return;
+  commit({ ...state, hostDefaultPath: trimmed });
 }
 
 export function upsertMacro(input: {
@@ -195,7 +226,8 @@ export function deleteMacro(id: string): void {
 export function resetBuiltinMacros(): void {
   const customOnly = state.macros.filter((m) => !m.builtin);
   commit({
-    configPath: state.configPath || DEFAULT_DEV_CONFIG_PATH,
+    configPath: state.configPath,
+    hostDefaultPath: state.hostDefaultPath,
     macros: [...DEFAULT_BUILTIN_MACROS.map((m) => ({ ...m })), ...customOnly],
   });
 }
@@ -216,8 +248,9 @@ export function expandSlashMacro(raw: string): { matched: true; cmd: string; exp
   if (!macro) return { matched: false };
 
   const effectiveArgs = rest || macro.defaultArgs || "";
+  const effectivePath = resolveEffectiveConfigPath(state);
   const body = macro.template
-    .replaceAll("{{configPath}}", state.configPath || DEFAULT_DEV_CONFIG_PATH)
+    .replaceAll("{{configPath}}", effectivePath)
     .replaceAll("{{args}}", effectiveArgs || "（无附加参数）");
 
   const headerLine = `[快捷指令 ${macro.cmd}]${effectiveArgs ? ` ${effectiveArgs}` : ""}`;

@@ -76,22 +76,24 @@ export function decodeCmdText(b64: string): string {
 }
 
 /** wt 标题：目录名去掉 ; 和 "；配置了 windowTitle（产品模式，P19-S2）时用它 */
-export function windowTitle(cwd: string, custom = ""): string {
+export function windowTitle(cwd: string, custom = "", engine: AgentEngine = "claude"): string {
   const fixed = custom.replace(/[;"]/g, "").trim();
   if (fixed) return fixed;
   const base = cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
-  return `Claude · ${base.replace(/[;"]/g, "") || "session"}`;
+  const prefix = engine === "agy" ? "AGY" : "Claude";
+  return `${prefix} · ${base.replace(/[;"]/g, "") || "session"}`;
 }
 
 /** wt.exe 参数（不用 -d，目录切换由 cmdText 的 Set-Location 完成） */
-export function buildWtArgs(opts: { cwd: string; shell: string; encoded: string; window?: string; title?: string }): string[] {
+export function buildWtArgs(opts: { cwd: string; shell: string; encoded: string; window?: string; title?: string; engine?: AgentEngine }): string[] {
   // window：默认 "0"（最近使用的 WT 窗口新开标签）；CLAUDEDOCK_WT_WINDOW=new 时新开窗口（诊断/测试用，P18-S11）
-  return ["-w", opts.window || "0", "new-tab", "--title", windowTitle(opts.cwd, opts.title ?? ""), opts.shell, "-NoLogo", "-EncodedCommand", opts.encoded];
+  return ["-w", opts.window || "0", "new-tab", "--title", windowTitle(opts.cwd, opts.title ?? "", opts.engine), opts.shell, "-NoLogo", "-EncodedCommand", opts.encoded];
 }
 
 /** cmd start 的整行命令（第一个带引号参数是标题，必须手工拼好整行） */
-export function buildStartCommandLine(opts: { shell: string; encoded: string }): string {
-  return `start "Claude" "${opts.shell}" -NoLogo -EncodedCommand ${opts.encoded}`;
+export function buildStartCommandLine(opts: { shell: string; encoded: string; title?: string }): string {
+  const title = (opts.title || "Claude").replace(/"/g, "");
+  return `start "${title}" "${opts.shell}" -NoLogo -EncodedCommand ${opts.encoded}`;
 }
 
 export type WhichFn = (name: string) => string | null;
@@ -225,12 +227,24 @@ export interface LauncherOptions {
 export const CLAUDE_NOT_FOUND_MESSAGE = `claude_not_found：未找到 Claude Code，安装方式：${CLAUDE_INSTALL_HINT}`;
 export const AGY_NOT_FOUND_MESSAGE = `agy_not_found：未找到 Antigravity CLI (agy)，安装方式：${AGY_INSTALL_HINT}`;
 
-/** 拉起窗口前检查 agy 是否可用 */
-export function defaultCheckAgy(config: DockConfig): string | null {
+/** 拉起窗口前检查 agy 是否可用（兼容 Windows .cmd/.bat 的 cmd.exe /d /s /c 包装） */
+export function defaultCheckAgy(
+  config: DockConfig,
+  deps: { platform?: NodeJS.Platform; existsFn?: (p: string) => boolean } = {},
+): string | null {
   try {
-    const r = resolveAgy({ configAgyPath: config.agyPath, runVersion: () => undefined });
-    const exe = r.cmd[0] ?? "";
-    if (!exe || (isAbsolute(exe) && !existsSync(exe))) return AGY_NOT_FOUND_MESSAGE;
+    const r = resolveAgy({
+      configAgyPath: config.agyPath,
+      platform: deps.platform,
+      exists: deps.existsFn,
+      runVersion: () => undefined,
+    });
+    const targetExe = (r.cmd.length >= 5 && r.cmd[0]?.toLowerCase() === "cmd.exe" && r.cmd[3]?.toLowerCase() === "/c")
+      ? (r.cmd[4] ?? "")
+      : (r.cmd[0] ?? "");
+    const exists = deps.existsFn ?? existsSync;
+    const isAbs = isAbsolute(targetExe) || /^[A-Za-z]:[\\/]/.test(targetExe);
+    if (!targetExe || (isAbs && !exists(targetExe))) return AGY_NOT_FOUND_MESSAGE;
     return null;
   } catch (e) {
     if (e instanceof AgyNotFoundError) return AGY_NOT_FOUND_MESSAGE;
@@ -392,10 +406,28 @@ export class Launcher {
       const term = mode === "wt" || mode === "auto" ? findTerminal(which, this.opts.appDir) : null;
       if (mode === "wt" || (mode === "auto" && term)) {
         log("info", "launcher", "open window", { terminal: term?.source ?? "wt.exe" });
-        exec({ kind: "wt", exe: term?.exe ?? "wt.exe", argv: buildWtArgs({ cwd, shell: shellExe(pickShell(mode, which), which), encoded, window: process.env.CLAUDEDOCK_WT_WINDOW, title: this.opts.config.windowTitle ?? "" }) });
+        exec({
+          kind: "wt",
+          exe: term?.exe ?? "wt.exe",
+          argv: buildWtArgs({
+            cwd,
+            shell: shellExe(pickShell(mode, which), which),
+            encoded,
+            window: process.env.CLAUDEDOCK_WT_WINDOW,
+            title: this.opts.config.windowTitle ?? "",
+            ...(req.engine ? { engine: req.engine } : {}),
+          }),
+        });
       } else {
         const kind: ShellKind = mode === "pwsh" || mode === "powershell" ? mode : pickShell(mode, which);
-        exec({ kind: "start", line: buildStartCommandLine({ shell: shellExe(kind, which), encoded }) });
+        exec({
+          kind: "start",
+          line: buildStartCommandLine({
+            shell: shellExe(kind, which),
+            encoded,
+            ...(req.engine === "agy" ? { title: "AGY" } : {}),
+          }),
+        });
       }
     } catch (e) {
       log("warn", "launcher", "window launch failed", { error: String(e).slice(0, 120) });

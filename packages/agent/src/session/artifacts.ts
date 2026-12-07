@@ -10,6 +10,7 @@ import { basename, dirname, extname, isAbsolute, normalize, relative, resolve } 
 import type { ArtifactAction, ArtifactItem, ArtifactScope } from "@claudedock/shared";
 import { isHardBlocked, isSameOrInside, resolveSafeRealPath } from "../daemon/files/policy";
 import { uploadsDir } from "../paths";
+import { unwrapAgyArgs } from "./tool-format";
 
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]);
 // 匹配 Windows 盘符绝对路径（含常见扩展名），兼容带空格或中文的路径片段（遇到引号/反引号/尖括号/换行/竖线停止）
@@ -162,12 +163,13 @@ export class ArtifactTracker {
   /** 在 PostToolUse 阶段捕获工具写入/修改/生成的产物 */
   observeToolResult(toolName: string, toolInput: unknown, toolResponse: unknown): ArtifactItem[] {
     const changed: ArtifactItem[] = [];
-    const input = isRec(toolInput) ? toolInput : {};
+    const input = unwrapAgyArgs(toolInput);
     if (WRITE_TOOLS.has(toolName)) {
       const fp = typeof input.file_path === "string" ? input.file_path
         : (typeof input.path === "string" ? input.path
           : (typeof input.Path === "string" ? input.Path
-            : (typeof input.TargetFile === "string" ? input.TargetFile : "")));
+            : (typeof input.TargetFile === "string" ? input.TargetFile
+              : (typeof input.AbsolutePath === "string" ? input.AbsolutePath : ""))));
       if (fp) {
         const action: ArtifactAction = (toolName === "Write" || toolName === "write_file" || toolName === "write_to_file") ? "created" : "modified";
         const item = this.recordFile(fp, action, toolName);

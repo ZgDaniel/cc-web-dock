@@ -67,3 +67,31 @@ test("P11-S4 selftest：不联网自检通过/配置坏时失败", async () => {
   const bad = await runSelftest(home2, { ptyCheckFn: async () => true });
   expect(bad.exitCode).toBe(1);
 });
+
+test("doctor 在调用 ptyBackend 前先完成 ptySelfCheck，Windows 准确报告随包新版 ConPTY", async () => {
+  const home = tmpDir("doctor-conpty-order"); dirs.push(home);
+  writeCfg(home, { hubUrl: "ws://127.0.0.1:9/agent", deviceToken: "x".repeat(24) });
+  const order: string[] = [];
+  let loaded = false;
+  const d = await runDoctor(home, {
+    platform: "win32",
+    resolveClaudeFn: goodClaude,
+    ptyCheckFn: async () => {
+      order.push("selfCheck");
+      loaded = true;
+      return true;
+    },
+    ptyBackendFn: () => {
+      order.push("backend");
+      return loaded ? "conpty" : "system";
+    },
+    probeDaemonFn: async () => true,
+    fetchFn: (async () => new Response("ok", { status: 200 })) as unknown as typeof fetch,
+    readSettingsFn: () => null,
+    findTerminalFn: () => ({ exe: "wt.exe", source: "system" }),
+  });
+  expect(order).toEqual(["selfCheck", "backend"]);
+  const ptyCheck = d.checks.find((c) => c.name === "伪终端");
+  expect(ptyCheck?.ok).toBe(true);
+  expect(ptyCheck?.detail).toContain("随包新版 ConPTY");
+});

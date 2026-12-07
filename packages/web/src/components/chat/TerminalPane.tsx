@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { TerminalCell } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
 import { computeTermSize, terminalFontSize } from "../../lib/format";
 import { TERM_DEFAULT_BG, themeColor, type TermTheme } from "../../lib/term-colors";
+import { accumulateWheelLines, clampScrollLines } from "../../lib/terminal-wheel";
 import { useStore } from "../../state/store";
 
 /** 终端画面左右留白（px），文字不贴屏幕边缘（P18-S9） */
 const TERM_PAD = 6;
+/** 桌面端高频滚轮/触控板合包节流间隔（ms） */
+const WHEEL_THROTTLE_MS = 48;
+/** 滚轮空闲超过此阈值后重置小数余量（ms） */
+const WHEEL_REMAINDER_IDLE_MS = 400;
 
 /**
  * 终端画面（P18-S3）：占据会话页的中间区域（不再是全屏抽屉），下方是键盘面板。
@@ -120,15 +125,73 @@ export default function TerminalPane({ sessionId, client }: { sessionId: string;
     canvas.dataset.fontSize = fontSize.toFixed(1);
   }, [frame]);
 
-  function sendScroll(deltaLines: number) {
-    if (!frame || deltaLines === 0) return;
-    void client.request({ type: "terminal.scroll", v: 1, reqId: newReqId(), sessionId, epoch: frame.epoch, deltaLines: Math.max(-60, Math.min(60, deltaLines)) });
-  }
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+
+  const sendScroll = useCallback((deltaLines: number) => {
+    const curFrame = frameRef.current;
+    const clamped = clampScrollLines(deltaLines);
+    if (!curFrame || clamped === 0) return;
+    void client.request({ type: "terminal.scroll", v: 1, reqId: newReqId(), sessionId, epoch: curFrame.epoch, deltaLines: clamped });
+  }, [client, sessionId]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let remainder = 0;
+    let pending = 0;
+    let lastFlushAt = 0;
+    let lastEventAt = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const flush = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (pending === 0) return;
+      const batch = clampScrollLines(pending);
+      pending = 0;
+      lastFlushAt = Date.now();
+      if (batch !== 0) sendScroll(batch);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const curFrame = frameRef.current;
+      if (!curFrame) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastEventAt > WHEEL_REMAINDER_IDLE_MS) {
+        remainder = 0;
+      }
+      lastEventAt = now;
+      const acc = accumulateWheelLines(remainder, {
+        deltaY: e.deltaY,
+        deltaMode: e.deltaMode,
+        pageRows: curFrame.rows,
+      });
+      remainder = acc.remainder;
+      if (acc.lines === 0) return;
+      pending += acc.lines;
+      const elapsed = now - lastFlushAt;
+      if (!timer && elapsed >= WHEEL_THROTTLE_MS) {
+        flush();
+      } else if (!timer) {
+        timer = setTimeout(flush, Math.max(8, WHEEL_THROTTLE_MS - elapsed));
+      }
+    };
+
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("wheel", onWheel);
+      if (timer) clearTimeout(timer);
+    };
+  }, [sendScroll]);
 
   return (
     <div className="terminal-pane" role="region" aria-label="终端画面">
       <div ref={wrapRef} className="terminal-wrap">
-        <canvas ref={canvasRef} className="terminal-canvas" aria-label="原生终端画面，单指滑动翻阅"
+        <canvas ref={canvasRef} className="terminal-canvas" aria-label="原生终端画面，支持滚轮与单指滑动翻阅"
           onPointerDown={(e) => { dragRef.current = { lastY: e.clientY, acc: 0 }; e.currentTarget.setPointerCapture(e.pointerId); }}
           onPointerMove={(e) => {
             const d = dragRef.current;

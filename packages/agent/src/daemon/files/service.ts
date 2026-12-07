@@ -7,12 +7,13 @@
  * - 同时向 Telegram / 飞书聊天通道暴露本机同步/异步读写辅助接口，复用同一份路径安全策略。
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
   b64uDecode, b64uEncode, FILE_LIMITS,
   type AgentMsg, type ArtifactItem, type ArtifactScope, type BrowserMsg, type FileEntry, type FileRoot, type SessionSummary,
 } from "@claudedock/shared";
+import { renameWithRetrySync } from "../../atomic-write";
 import type { DockConfig } from "../../config";
 import { log } from "../../log";
 import { uploadsDir } from "../../paths";
@@ -662,7 +663,7 @@ export class FileService {
       return;
     }
     try {
-      renameSync(st.partPath, st.finalPath);
+      renameWithRetrySync(st.partPath, st.finalPath);
     } catch (e) {
       try { rmSync(st.partPath, { force: true }); } catch { /* ignore */ }
       await this.opts.sendToBrowser(st.browser, { type: "file.transfer.error", v: 1, transferId: st.transferId, code: "write_error", message: String((e as Error).message ?? e).slice(0, 200) });

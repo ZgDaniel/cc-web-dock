@@ -2,6 +2,7 @@ import { useState } from "react";
 import { confirmDialog } from "../../lib/dialog";
 import {
   DEFAULT_DEV_CONFIG_PATH,
+  FALLBACK_DEV_CONFIG_PATH,
   deleteMacro,
   resetBuiltinMacros,
   setMacroConfigPath,
@@ -87,6 +88,9 @@ export default function MacrosTab({
     if (ok) resetBuiltinMacros();
   }
 
+  const defaultHintPath = macroConfig.hostDefaultPath?.trim() || DEFAULT_DEV_CONFIG_PATH || "";
+  const isUsingCustomPath = Boolean(configPathDraft.trim());
+
   return (
     <>
       <section className="settings-section">
@@ -97,7 +101,10 @@ export default function MacrosTab({
             value={configPathDraft}
             onChange={(e) => onChangeConfigPath(e.target.value)}
             onBlur={() => setMacroConfigPath(configPathDraft)}
-            placeholder={DEFAULT_DEV_CONFIG_PATH || "/path/to/config/dev.json"}
+            placeholder={
+              defaultHintPath
+              || "留空使用主机默认，如 C:\\Users\\user\\.config\\cc-web-dock\\dev.json 或 ~/.config/cc-web-dock/dev.json"
+            }
           />
           <button type="button" className="btn" onClick={() => setMacroConfigPath(configPathDraft)}>
             保存路径
@@ -110,6 +117,15 @@ export default function MacrosTab({
           >
             配置凭据
           </button>
+        </div>
+        <div className="muted settings-note macro-path-hint">
+          {isUsingCustomPath ? (
+            <>已自定义路径（清空并保存可恢复跟随主机默认路径）</>
+          ) : defaultHintPath ? (
+            <>当前使用主机默认路径：<code>{defaultHintPath}</code></>
+          ) : (
+            <>留空将自动使用主机默认路径（如 <code>{FALLBACK_DEV_CONFIG_PATH}</code>），打开「配置凭据」后自动同步实际路径</>
+          )}
         </div>
       </section>
 

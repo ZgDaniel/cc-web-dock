@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { zipSync } from "fflate";
 import { ensureConfigFromExample, isHubConfigured, loadConfig } from "../src/config";
@@ -10,7 +10,7 @@ import { ensureProfileFromExample } from "../src/profile";
 import {
   applyCoreUpdate, applyMirror, applyProductUpdate, canSelfUpdateBinary, checkForUpdates,
   cleanupOldPosixBackups, clearUpdateCheckCache, compareVersions, isProtectedUserPath,
-  latestManifestUrl, parseWindowsProxyServer, runFinishUpdate, UpdateApplyError,
+  latestManifestUrl, parseWindowsProxyServer, rollbackWindowsFiles, runFinishUpdate, UpdateApplyError,
   type FinishUpdateSpawnArgs, type UpdateProgressStage,
 } from "../src/updater";
 import { cleanupDir, tmpDir } from "./util";
@@ -165,6 +165,7 @@ test("双轨自更新：独立检查核心与产品、SHA-256 校验拦截、热
   const coreRes = await applyCoreUpdate(home, "9.1.0", coreManifest.assets.core, {
     fetchFn: mockFetch,
     platform: "win32",
+    smokeTestFn: async () => ({ ok: true, output: "9.1.0" }),
     stopDaemonFn: async () => { stopped++; },
     startDaemonFn: async () => { started++; },
   });
@@ -256,6 +257,7 @@ test("已配 Hub 时优先经 Hub /updates/ 携带 Bearer 令牌拉取，Hub 不
   const res = await applyCoreUpdate(home, "9.5.0", check.core.asset!, {
     fetchFn: mockFetch,
     platform: "win32",
+    smokeTestFn: async () => ({ ok: true, output: "9.5.0" }),
     stopDaemonFn: async () => undefined,
     startDaemonFn: async () => undefined,
   });
@@ -550,4 +552,264 @@ test("inDaemon 模式下不自杀，推送 restarting 后派发 detached __finis
   expect(finishStops).toBe(1);
   expect(finishStarts).toBe(2);
   expect(readFileSync(targetExe, "utf8")).toContain("old-daemon-1.0.0");
+});
+
+test("Windows 非产品独立二进制模式定位 dirname(execPath) 并支持完整多文件热替换", async () => {
+  const root = tmpDir("upd-win-standalone");
+  dirs.push(root);
+  const home = join(root, "home");
+  const appDir = join(root, "app");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(appDir, { recursive: true });
+  const exePath = join(appDir, "claudedock.exe");
+  writeFileSync(exePath, "OLD-STANDALONE-EXE", "utf8");
+  writeFileSync(join(appDir, "conpty.dll"), "OLD-STANDALONE-DLL", "utf8");
+
+  const te = new TextEncoder();
+  const zipBytes = zipSync({
+    "claudedock.exe": te.encode("NEW-STANDALONE-EXE"),
+    "conpty.dll": te.encode("NEW-STANDALONE-DLL"),
+    "OpenConsole.exe": te.encode("NEW-STANDALONE-OC"),
+  });
+  const asset = {
+    name: "claudedock-core-v9.2.0-win-x64.zip",
+    url: "https://dl.test/win-standalone.zip",
+    size: zipBytes.byteLength,
+    sha256: sha(zipBytes),
+  };
+
+  let smokeCheckedPath = "";
+  const res = await applyCoreUpdate(home, "9.2.0", asset, {
+    fetchFn: (async () => new Response(zipBytes)) as unknown as typeof fetch,
+    platform: "win32",
+    execPath: exePath,
+    smokeTestFn: async (p) => { smokeCheckedPath = p; return { ok: true, output: "9.2.0" }; },
+    stopDaemonFn: async () => undefined,
+    startDaemonFn: async () => undefined,
+  });
+
+  expect(smokeCheckedPath).toContain(join(appDir, ".update-stage-"));
+  expect(readFileSync(exePath, "utf8")).toBe("NEW-STANDALONE-EXE");
+  expect(readFileSync(join(appDir, "conpty.dll"), "utf8")).toBe("NEW-STANDALONE-DLL");
+  expect(readFileSync(join(appDir, "OpenConsole.exe"), "utf8")).toBe("NEW-STANDALONE-OC");
+  expect(existsSync(join(home, "claudedock.exe"))).toBe(false);
+  expect(readFileSync(join(res.backupDir, "claudedock.exe"), "utf8")).toBe("OLD-STANDALONE-EXE");
+  expect(readFileSync(join(res.backupDir, "conpty.dll"), "utf8")).toBe("OLD-STANDALONE-DLL");
+  expect(readdirSync(appDir).filter((n) => n.startsWith(".update-stage-"))).toEqual([]);
+});
+
+test("Windows 冒烟预检失败时立即清理暂存目录并中止，绝不触碰现网文件或停守护进程", async () => {
+  const { root, home } = setupProductDir();
+  const te = new TextEncoder();
+  const zipBytes = zipSync({
+    "claudedock.exe": te.encode("CORRUPTED-EXE"),
+    "conpty.dll": te.encode("CORRUPTED-DLL"),
+  });
+  const asset = {
+    name: "claudedock-core-v9.3.0-win-x64.zip",
+    url: "https://dl.test/win-bad-smoke.zip",
+    size: zipBytes.byteLength,
+    sha256: sha(zipBytes),
+  };
+
+  let stopped = 0;
+  let caught: unknown;
+  try {
+    await applyCoreUpdate(home, "9.3.0", asset, {
+      fetchFn: (async () => new Response(zipBytes)) as unknown as typeof fetch,
+      platform: "win32",
+      smokeTestFn: async () => ({ ok: false, exitCode: 1, error: "smoke failed" }),
+      stopDaemonFn: async () => { stopped++; },
+    });
+  } catch (e) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(UpdateApplyError);
+  expect((caught as UpdateApplyError).rolledBack).toBe(false);
+  expect((caught as Error).message).toContain("冒烟预检失败");
+  expect(stopped).toBe(0);
+  expect(readFileSync(join(root, "core", "demo-agent.exe"), "utf8")).toBe("OLD-EXE-BINARY");
+  expect(readFileSync(join(root, "core", "conpty.dll"), "utf8")).toBe("OLD-CONPTY");
+  expect(readdirSync(join(root, "core")).filter((n) => n.startsWith(".update-stage-"))).toEqual([]);
+});
+
+test("Windows 多文件事务替换中途失败自动全量回滚并清理暂存目录", async () => {
+  const { root, home } = setupProductDir();
+  const te = new TextEncoder();
+  const zipBytes = zipSync({
+    "claudedock.exe": te.encode("NEW-EXE-MIDFAIL"),
+    "conpty.dll": te.encode("NEW-DLL-MIDFAIL"),
+    "OpenConsole.exe": te.encode("NEW-OC-MIDFAIL"),
+  });
+  const asset = {
+    name: "claudedock-core-v9.3.1-win-x64.zip",
+    url: "https://dl.test/win-midfail.zip",
+    size: zipBytes.byteLength,
+    sha256: sha(zipBytes),
+  };
+
+  let caught: unknown;
+  let failedOnce = false;
+  try {
+    await applyCoreUpdate(home, "9.3.1", asset, {
+      fetchFn: (async () => new Response(zipBytes)) as unknown as typeof fetch,
+      platform: "win32",
+      smokeTestFn: async () => ({ ok: true, output: "9.3.1" }),
+      stopDaemonFn: async () => undefined,
+      renameSyncFn: (src, dest) => {
+        // 模拟把暂存的新 conpty.dll 放入 coreDir 时发生不可恢复错误
+        if (!failedOnce && src.includes(".update-stage-") && dest.endsWith("conpty.dll")) {
+          failedOnce = true;
+          const err = new Error("ENOENT simulated") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        }
+        renameSync(src, dest);
+      },
+    });
+  } catch (e) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(UpdateApplyError);
+  expect((caught as UpdateApplyError).rolledBack).toBe(true);
+  expect(readFileSync(join(root, "core", "demo-agent.exe"), "utf8")).toBe("OLD-EXE-BINARY");
+  expect(readFileSync(join(root, "core", "conpty.dll"), "utf8")).toBe("OLD-CONPTY");
+  expect(existsSync(join(root, "core", "OpenConsole.exe"))).toBe(false);
+  expect(readdirSync(join(root, "core")).filter((n) => n.startsWith(".update-stage-"))).toEqual([]);
+});
+
+test("Windows inDaemon 防自杀交接 __finish-update 与多文件健康探测失败全量回滚", async () => {
+  const { root, home } = setupProductDir();
+  writeFileSync(join(root, "core", "OpenConsole.exe"), "OLD-OC", "utf8");
+  const te = new TextEncoder();
+  const zipBytes = zipSync({
+    "claudedock.exe": te.encode("NEW-WIN-DAEMON-9.4.0"),
+    "conpty.dll": te.encode("NEW-WIN-CONPTY-9.4.0"),
+    "OpenConsole.exe": te.encode("NEW-WIN-OC-9.4.0"),
+  });
+  const asset = {
+    name: "claudedock-core-v9.4.0-win-x64.zip",
+    url: "https://dl.test/win-handoff.zip",
+    size: zipBytes.byteLength,
+    sha256: sha(zipBytes),
+  };
+
+  let stoppedDirectly = 0;
+  let spawned: FinishUpdateSpawnArgs | null = null;
+  const stages: UpdateProgressStage[] = [];
+
+  const res = await applyCoreUpdate(home, "9.4.0", asset, {
+    fetchFn: (async () => new Response(zipBytes)) as unknown as typeof fetch,
+    platform: "win32",
+    inDaemon: true,
+    handoffFlushMs: 0,
+    smokeTestFn: async () => ({ ok: true, output: "9.4.0" }),
+    stopDaemonFn: async () => { stoppedDirectly++; },
+    spawnFinishUpdateFn: (args) => { spawned = args; },
+    onProgress: (stage) => stages.push(stage),
+  });
+
+  expect(res.handoffSpawned).toBe(true);
+  expect(stoppedDirectly).toBe(0);
+  expect(stages).toContain("restarting");
+  expect(spawned).not.toBeNull();
+  expect(spawned!.platform).toBe("win32");
+  expect(spawned!.serviceManaged).toBe(false);
+  expect(spawned!.coreDir).toBe(join(root, "core"));
+  expect(spawned!.backupDir).toBe(res.backupDir);
+  expect(spawned!.files).toEqual(expect.arrayContaining(["demo-agent.exe", "conpty.dll", "OpenConsole.exe"]));
+  expect(readFileSync(join(root, "core", "demo-agent.exe"), "utf8")).toBe("NEW-WIN-DAEMON-9.4.0");
+  expect(readFileSync(join(root, "core", "conpty.dll"), "utf8")).toBe("NEW-WIN-CONPTY-9.4.0");
+  expect(readFileSync(join(root, "core", "OpenConsole.exe"), "utf8")).toBe("NEW-WIN-OC-9.4.0");
+
+  // 模拟独立 __finish-update 恢复子进程：即使误传 serviceManaged=true 在 win32 下也强制直接拉新；探测失败后全量回滚多文件
+  let finishStops = 0;
+  let finishStarts = 0;
+  const finishRes = await runFinishUpdate({
+    target: spawned!.target,
+    backup: spawned!.backup,
+    backupDir: spawned!.backupDir,
+    coreDir: spawned!.coreDir,
+    files: spawned!.files,
+    platform: "win32",
+    home: spawned!.home,
+    oldPid: 0,
+    serviceManaged: true,
+    probeTimeoutMs: 50,
+    probeIntervalMs: 10,
+    stopDaemonFn: async () => { finishStops++; },
+    startDaemonFn: async () => { finishStarts++; },
+    probeDaemonFn: async () => false,
+    sleepFn: async () => undefined,
+  });
+
+  expect(finishRes).toEqual({ ok: false, rolledBack: true });
+  expect(finishStops).toBe(1);
+  expect(finishStarts).toBe(2);
+  expect(readFileSync(join(root, "core", "demo-agent.exe"), "utf8")).toBe("OLD-EXE-BINARY");
+  expect(readFileSync(join(root, "core", "conpty.dll"), "utf8")).toBe("OLD-CONPTY");
+  expect(readFileSync(join(root, "core", "OpenConsole.exe"), "utf8")).toBe("OLD-OC");
+  // 未被进程句柄锁定时，rollbackWindowsFiles 会顺带清理 failed-<ts> 目录不留垃圾
+  expect(readdirSync(res.backupDir).filter((n) => n.startsWith("failed-"))).toEqual([]);
+
+  // 直接验证 rollbackWindowsFiles 的执行顺序：必须先把运行中/新版 dest 移入 failed-<ts>/，再把 bak 移回 dest
+  const rRoot = tmpDir("upd-win-rb-order");
+  dirs.push(rRoot);
+  const cDir = join(rRoot, "core");
+  const bDir = join(rRoot, "bak");
+  mkdirSync(cDir, { recursive: true });
+  mkdirSync(bDir, { recursive: true });
+  writeFileSync(join(cDir, "claudedock.exe"), "NEW-LOCKED", "utf8");
+  writeFileSync(join(bDir, "claudedock.exe"), "OLD-GOOD", "utf8");
+  const ops: Array<[string, string]> = [];
+  const ok = rollbackWindowsFiles(cDir, bDir, ["claudedock.exe"], "t1", (s, d) => {
+    ops.push([s, d]);
+    renameSync(s, d);
+  });
+  expect(ok).toBe(true);
+  expect(ops).toEqual([
+    [join(cDir, "claudedock.exe"), join(bDir, "failed-t1", "claudedock.exe")],
+    [join(bDir, "claudedock.exe"), join(cDir, "claudedock.exe")],
+  ]);
+  expect(readFileSync(join(cDir, "claudedock.exe"), "utf8")).toBe("OLD-GOOD");
+});
+
+test("Windows CLI 模式健康探测失败自动多文件全量回滚并重拉旧版", async () => {
+  const { root, home } = setupProductDir();
+  const te = new TextEncoder();
+  const zipBytes = zipSync({
+    "claudedock.exe": te.encode("NEW-WIN-FLAKY"),
+    "conpty.dll": te.encode("NEW-DLL-FLAKY"),
+  });
+  const asset = {
+    name: "claudedock-core-v9.4.1-win-x64.zip",
+    url: "https://dl.test/win-cli-flaky.zip",
+    size: zipBytes.byteLength,
+    sha256: sha(zipBytes),
+  };
+
+  let startCalls = 0;
+  let caught: unknown;
+  try {
+    await applyCoreUpdate(home, "9.4.1", asset, {
+      fetchFn: (async () => new Response(zipBytes)) as unknown as typeof fetch,
+      platform: "win32",
+      smokeTestFn: async () => ({ ok: true, output: "9.4.1" }),
+      stopDaemonFn: async () => undefined,
+      startDaemonFn: async () => { startCalls++; },
+      probeDaemonFn: async () => false,
+      restartProbeTimeoutMs: 50,
+      restartProbeIntervalMs: 10,
+    });
+  } catch (e) {
+    caught = e;
+  }
+
+  expect(caught).toBeInstanceOf(UpdateApplyError);
+  expect((caught as UpdateApplyError).rolledBack).toBe(true);
+  expect(startCalls).toBe(2);
+  expect(readFileSync(join(root, "core", "demo-agent.exe"), "utf8")).toBe("OLD-EXE-BINARY");
+  expect(readFileSync(join(root, "core", "conpty.dll"), "utf8")).toBe("OLD-CONPTY");
 });

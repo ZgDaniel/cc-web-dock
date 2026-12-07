@@ -1,16 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgyNotFoundError, resolveAgy } from "../src/agy-path";
+import { AgyNotFoundError, resolveAgy, wrapWinBatchCmd } from "../src/agy-path";
+import { DEFAULT_CONFIG } from "../src/config";
+import { defaultCheckAgy } from "../src/daemon/launcher";
+import { deleteEnvCaseInsensitive } from "../src/env";
 import { handleMcpMessage } from "../src/mcp-bridge";
 import { AgyHookAdapter, agyHookStdoutResponse, extractAgyUserText } from "../src/session/agy-adapter";
-import { buildAgyHooksJson, ensureAgyBridgePlugin } from "../src/session/agy-plugin";
+import { buildAgyHookScriptCmd, buildAgyHooksJson, ensureAgyBridgePlugin } from "../src/session/agy-plugin";
 import { ArtifactTracker } from "../src/session/artifacts";
 import { BlockEngine } from "../src/session/block-engine";
-import { buildAgyArgs, parseSessionArgs } from "../src/session/host";
+import { buildAgyArgs, buildClaudeEnv, NESTED_ENV, parseSessionArgs, trustOptionArrowKey } from "../src/session/host";
 import { JsonlReader } from "../src/session/jsonl-reader";
-import { formatTool, isSendFileToolName, isTaskTool } from "../src/session/tool-format";
+import { formatTool, isSendFileToolName, isTaskTool, unwrapAgyArgs } from "../src/session/tool-format";
 
 describe("agy-path", () => {
   test("resolves env override, config path, and PATH", () => {
@@ -45,11 +48,104 @@ describe("agy-plugin", () => {
       expect(mcp.mcpServers.claudedock.command).toBe("/usr/local/bin/claudedock");
       expect(mcp.mcpServers.claudedock.args).toEqual(["mcp-bridge", "--from-env"]);
 
-      const winHooks = buildAgyHooksJson("win32");
-      expect(JSON.stringify(winHooks)).toContain("hook.cmd PreToolUse");
+      const winHooks = buildAgyHooksJson("win32", ["C:\\Program Files\\Claude Dock\\claudedock.exe"]);
+      const winJson = JSON.stringify(winHooks);
+      expect(winJson).not.toContain("hook.cmd");
+      expect(winJson).toContain('\\"C:\\\\Program Files\\\\Claude Dock\\\\claudedock.exe\\" hook-forward --engine agy --event PreToolUse --from-env');
+
+      const cmdScript = buildAgyHookScriptCmd(["C:\\Program Files\\Claude Dock\\claudedock.exe"]);
+      expect(cmdScript).toContain("chcp 65001 >nul");
+      expect(cmdScript).toContain('"C:\\Program Files\\Claude Dock\\claudedock.exe" hook-forward');
+      expect(cmdScript).not.toContain('\\"');
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
+  });
+
+  test("hook-forward --engine agy --from-env returns safe defaults when CLAUDEDOCK_HOOK_URL is unset", () => {
+    const mainTs = join(import.meta.dir, "..", "src", "main.ts");
+    const cleanEnv = { ...process.env };
+    deleteEnvCaseInsensitive(cleanEnv, ["CLAUDEDOCK_HOOK_URL"]);
+
+    const pre = Bun.spawnSync([process.execPath, mainTs, "hook-forward", "--engine", "agy", "--event", "PreToolUse", "--from-env"], {
+      env: cleanEnv,
+      stdin: new TextEncoder().encode("{}"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(pre.exitCode).toBe(0);
+    expect(JSON.parse(new TextDecoder().decode(pre.stdout))).toEqual({ decision: "ask" });
+
+    const post = Bun.spawnSync([process.execPath, mainTs, "hook-forward", "--engine", "agy", "--event", "PostToolUse", "--from-env"], {
+      env: cleanEnv,
+      stdin: new TextEncoder().encode("{}"),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(post.exitCode).toBe(0);
+    expect(JSON.parse(new TextDecoder().decode(post.stdout))).toEqual({});
+  });
+});
+
+describe("Windows agy path, env & trust direction", () => {
+  test("Windows resolveAgy prioritizes .exe over .cmd over bare shim, wraps .cmd/.bat, and scans AppData", () => {
+    expect(wrapWinBatchCmd("C:\\npm\\agy.cmd", "win32")).toEqual(["cmd.exe", "/d", "/s", "/c", "C:\\npm\\agy.cmd"]);
+    expect(wrapWinBatchCmd("C:\\bin\\agy.exe", "win32")).toEqual(["C:\\bin\\agy.exe"]);
+
+    // 1. where("agy.exe") 优先于 where("agy.cmd")
+    const rExe = resolveAgy({
+      agyCmd: [],
+      platform: "win32",
+      where: (n) => (n === "agy.exe" ? ["C:\\Tools\\agy.exe"] : n === "agy.cmd" ? ["C:\\npm\\agy.cmd"] : []),
+      runVersion: () => "1.6.0",
+    });
+    expect(rExe).toEqual({ cmd: ["C:\\Tools\\agy.exe"], version: "1.6.0" });
+
+    // 2. where("agy") 返回无后缀 npm bash shim + agy.cmd 时，跳过 shim 选 agy.cmd 并包装 cmd.exe
+    const rShim = resolveAgy({
+      agyCmd: [],
+      platform: "win32",
+      where: (n) => (n === "agy" ? ["C:\\Users\\u\\AppData\\Roaming\\npm\\agy", "C:\\Users\\u\\AppData\\Roaming\\npm\\agy.cmd"] : []),
+      runVersion: () => undefined,
+    });
+    expect(rShim).toEqual({ cmd: ["cmd.exe", "/d", "/s", "/c", "C:\\Users\\u\\AppData\\Roaming\\npm\\agy.cmd"] });
+
+    // 3. PATH 为空时扫描 %LOCALAPPDATA% / %APPDATA% 常见路径
+    const appDataCmd = "C:\\Users\\demo\\AppData\\Roaming\\npm\\agy.cmd";
+    const rScan = resolveAgy({
+      agyCmd: [],
+      platform: "win32",
+      where: () => [],
+      userProfile: "C:\\Users\\demo",
+      localAppData: "C:\\Users\\demo\\AppData\\Local",
+      appData: "C:\\Users\\demo\\AppData\\Roaming",
+      exists: (p) => p === appDataCmd,
+      runVersion: () => undefined,
+    });
+    expect(rScan).toEqual({ cmd: ["cmd.exe", "/d", "/s", "/c", appDataCmd] });
+
+    // 4. defaultCheckAgy 正确解包 cmd.exe /d /s /c 校验 r.cmd[4]
+    const cfg = { ...DEFAULT_CONFIG, agyPath: appDataCmd };
+    expect(defaultCheckAgy(cfg, { platform: "win32", existsFn: (p) => p === appDataCmd })).toBeNull();
+    expect(defaultCheckAgy(cfg, { platform: "win32", existsFn: () => false })).toContain("agy_not_found");
+  });
+
+  test("deleteEnvCaseInsensitive & NESTED_ENV strip mixed-case agy/claude markers; trustOptionArrowKey reverses for agy", () => {
+    expect(NESTED_ENV).toContain("ANTIGRAVITY_CONVERSATION_ID");
+    expect(NESTED_ENV).toContain("AGY_SESSION_ID");
+
+    const cleaned = buildClaudeEnv({
+      ClaudeCode: "1",
+      antigravity_conversation_id: "conv-1",
+      Agy_Session_Id: "sess-1",
+      USER_CUSTOM: "keep",
+    }, { EXTRA: "yes" });
+    expect(cleaned).toEqual({ USER_CUSTOM: "keep", EXTRA: "yes" });
+
+    expect(trustOptionArrowKey(true, "claude")).toBe("down");
+    expect(trustOptionArrowKey(false, "claude")).toBe("up");
+    expect(trustOptionArrowKey(true, "agy")).toBe("up");
+    expect(trustOptionArrowKey(false, "agy")).toBe("down");
   });
 });
 
@@ -198,6 +294,93 @@ describe("agy-adapter & jsonl-reader & block-engine", () => {
       expect(engine.state.activeTools).toBe(0);
       const toolB = engine.store.all().find((b) => b.kind === "tool" && b.toolUseId === "main_call_1");
       expect(toolB?.kind === "tool" && toolB.status === "error" && toolB.error === "已中断").toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("unwrapAgyArgs, multi_replace_file_content diff, AbsolutePath artifacts, and jsonl-reader agy aliases", () => {
+    // 1. 双重 JSON 编码与包装键解包
+    const doubleEncoded = JSON.stringify(JSON.stringify({ CommandLine: "echo double" }));
+    expect(unwrapAgyArgs(doubleEncoded)).toEqual({ CommandLine: "echo double" });
+    expect(unwrapAgyArgs({ args: JSON.stringify({ Command: "git status" }) })).toEqual({ Command: "git status" });
+    expect(unwrapAgyArgs({ input: JSON.stringify({ cmd: "bun test" }) })).toEqual({ cmd: "bun test" });
+
+    const cmdFmt = formatTool("run_command", doubleEncoded);
+    expect(cmdFmt.category).toBe("shell");
+    expect(cmdFmt.title).toBe("echo double");
+
+    const askFmt = formatTool("ask_question", JSON.stringify({ question: "部署到哪个环境？", options: ["staging", "prod"] }));
+    expect(askFmt.title).toBe("提问：部署到哪个环境？");
+
+    const multiDiff = formatTool("multi_replace_file_content", {
+      TargetFile: "/proj/a.ts",
+      ReplacementChunks: [
+        { TargetContent: "foo", ReplacementContent: "bar" },
+        { Target: "baz", Replacement: "qux" },
+      ],
+    }, "/proj");
+    expect(multiDiff.category).toBe("file");
+    expect(multiDiff.title).toBe("a.ts");
+    expect(multiDiff.diff).toEqual([
+      { path: "a.ts", before: "foo", after: "bar" },
+      { path: "a.ts", before: "baz", after: "qux" },
+    ]);
+
+    // 2. ArtifactTracker 支持双重编码参数与 AbsolutePath
+    const dir = mkdtempSync(join(tmpdir(), "cd-agy-art-"));
+    try {
+      const home = join(dir, "home");
+      const work = join(dir, "work");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(work, { recursive: true });
+      const createdFile = join(work, "generated.md");
+      writeFileSync(createdFile, "# hi\n", "utf8");
+
+      const tracker = new ArtifactTracker({ home, cwd: work, sessionId: "s1", sessionTitle: "demo" });
+      tracker.observeToolResult("write_to_file", JSON.stringify({ AbsolutePath: createdFile, CodeContent: "# hi\n" }), "OK");
+      expect(tracker.all().some((a) => a.path === createdFile && a.action === "created")).toBe(true);
+
+      // 3. JsonlReader 同批次无 step_index 两条 PLANNER_RESPONSE 不覆盖 messageId，且兼容别名与无 source USER_INPUT
+      const tp = join(dir, "transcript.jsonl");
+      writeFileSync(tp, [
+        JSON.stringify({ type: "USER_INPUT", content: "<USER_REQUEST>\n无 source 用户提问\n</USER_REQUEST>" }),
+        JSON.stringify({ type: "CONVERSATION_TITLE", title: "自动标题测试" }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          thought: "思考片段1",
+          response: "回复片段1",
+          modelName: "gemini-4-neon",
+          usage: { inputTokens: 120, cacheReadTokens: 30 },
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          response: "回复片段2",
+        }),
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          stepIdx: 9,
+          content: "带 stepIdx 的回复",
+        }),
+      ].join("\n") + "\n", "utf8");
+
+      const reader = new JsonlReader(tp);
+      const res = reader.readNew();
+      expect(reader.sessionSummary).toBe("自动标题测试");
+      expect(reader.lastModel).toBe("gemini-4-neon");
+      expect(reader.lastContextTokens).toBe(150);
+      expect(res.thinking).toHaveLength(1);
+      expect(res.thinking[0]!.text).toBe("思考片段1");
+      expect(res.assistantTexts).toHaveLength(3);
+      // 两条无 step_index 的记录必须具有互不相同的 messageId
+      expect(res.assistantTexts[0]!.messageId).not.toBe(res.assistantTexts[1]!.messageId);
+      expect(res.assistantTexts[0]!.text).toBe("回复片段1");
+      expect(res.assistantTexts[1]!.text).toBe("回复片段2");
+      expect(res.assistantTexts[2]!.messageId).toBe("agy-step-9");
+      expect(res.assistantTexts[2]!.text).toBe("带 stepIdx 的回复");
+
+      const hist = new JsonlReader(tp).readHistory(10);
+      expect(hist[0]).toEqual({ kind: "user", text: "无 source 用户提问" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_CONFIG, type DockConfig } from "../src/config";
-import { checkReadAccess, checkWriteAccess, isHardBlocked } from "../src/daemon/files/policy";
+import { buildFileRoots, checkReadAccess, checkWriteAccess, isHardBlocked } from "../src/daemon/files/policy";
 import { DEFAULT_UPLOAD_INSTRUCTION, formatUploadPrompt, sanitizeFileName } from "../src/daemon/files/uploads";
 import { ArtifactTracker } from "../src/session/artifacts";
 import { uploadsDir } from "../src/paths";
@@ -117,5 +117,39 @@ describe("R12 路径安全策略与跨目录产物追踪", () => {
     const withCap = formatUploadPrompt([{ path: upFile, size: 2048, mime: "image/png" }], "请修复里面的报错");
     expect(withCap).toContain("请修复里面的报错");
     expect(withCap).not.toContain(DEFAULT_UPLOAD_INSTRUCTION);
+  });
+
+  test("buildFileRoots 在 Windows + allowAnyDir=true 时枚举逻辑盘符并使用合法 FileRootKind(work)", () => {
+    const anyWinCfg: DockConfig = { ...baseCfg, allowAnyDir: true, workDirs: ["c:\\"] };
+    const existingDrives = new Set(["C:\\", "D:\\", "E:\\"]);
+    const winRoots = buildFileRoots({
+      home,
+      config: anyWinCfg,
+      platform: "win32",
+      existsFn: (p) => existingDrives.has(p) || p.toLowerCase() === "c:\\",
+    });
+    // C:\ 已由 workDirs 加入（大小写去重），D:\ 与 E:\ 由盘符枚举补充且 kind === "work"
+    const driveD = winRoots.find((r) => r.path === "D:\\");
+    const driveE = winRoots.find((r) => r.path === "E:\\");
+    expect(driveD).toEqual({ id: "drive:d", kind: "work", label: "本地磁盘 (D:)", path: "D:\\", readOnly: false });
+    expect(driveE).toEqual({ id: "drive:e", kind: "work", label: "本地磁盘 (E:)", path: "E:\\", readOnly: false });
+    expect(winRoots.filter((r) => r.path.toLowerCase() === "c:\\")).toHaveLength(1);
+
+    // allowAnyDir=false 或非 Windows 不枚举逻辑盘符
+    const restrictedRoots = buildFileRoots({
+      home,
+      config: { ...baseCfg, allowAnyDir: false, workDirs: [] },
+      platform: "win32",
+      existsFn: (p) => existingDrives.has(p),
+    });
+    expect(restrictedRoots.some((r) => r.id.startsWith("drive:"))).toBe(false);
+
+    const linuxRoots = buildFileRoots({
+      home,
+      config: { ...baseCfg, allowAnyDir: true, workDirs: [] },
+      platform: "linux",
+      existsFn: (p) => existingDrives.has(p),
+    });
+    expect(linuxRoots.some((r) => r.id.startsWith("drive:"))).toBe(false);
   });
 });

@@ -1,9 +1,23 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { AgentEngine, SessionSummary, WorkspaceData, WorkspaceSession, WorkspaceUpdateOp } from "@claudedock/shared";
 import { WorkspaceDataSchema } from "@claudedock/shared";
+import { atomicWriteFileSync } from "../atomic-write";
 import { stateDir } from "../paths";
 import { log } from "../log";
+
+/** 归一化目录去重键：Windows 路径或 win32 下统一斜杠、去尾分隔符并忽略大小写 */
+export function normalizeDirKey(dir: string, platform: NodeJS.Platform = process.platform): string {
+  const t = dir.trim();
+  if (!t) return "";
+  if (platform === "win32" || /^[a-zA-Z]:[\\/]/.test(t)) {
+    const unified = t.replace(/\//g, "\\").replace(/\\+$/, "");
+    // 盘符根目录如 C:\ 保留反斜杠
+    return (/^[a-zA-Z]:$/.test(unified) ? `${unified}\\` : unified).toLowerCase();
+  }
+  const stripped = t.replace(/\/+$/, "");
+  return stripped || "/";
+}
 
 export function workspaceFilePath(home: string): string {
   return join(stateDir(home), "workspace.json");
@@ -62,10 +76,7 @@ export class WorkspaceStore {
   private save(broadcast = true): void {
     this.data.updatedAt = Date.now();
     try {
-      mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.tmp`;
-      writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf8");
-      renameSync(tmp, this.file);
+      atomicWriteFileSync(this.file, JSON.stringify(this.data, null, 2));
     } catch (e) {
       log("warn", "workspace", "save workspace.json failed", { error: String(e).slice(0, 160) });
     }
@@ -178,7 +189,8 @@ export class WorkspaceStore {
   private recordRecentDirInternal(dir: string): void {
     const trimmed = dir.trim();
     if (!trimmed) return;
-    this.data.recentDirs = [trimmed, ...this.data.recentDirs.filter((d) => d !== trimmed)].slice(0, 12);
+    const key = normalizeDirKey(trimmed);
+    this.data.recentDirs = [trimmed, ...this.data.recentDirs.filter((d) => normalizeDirKey(d) !== key)].slice(0, 12);
   }
 
   applyUpdate(op: WorkspaceUpdateOp, liveSession?: SessionSummary): { ok: true } | { ok: false; code: string; message: string } {
@@ -271,9 +283,10 @@ export class WorkspaceStore {
       case "dir.pin": {
         const dir = op.dir.trim();
         if (!dir) return { ok: false, code: "invalid", message: "目录不能为空" };
-        const has = this.data.pinnedDirs.includes(dir);
+        const key = normalizeDirKey(dir);
+        const has = this.data.pinnedDirs.some((d) => normalizeDirKey(d) === key);
         if (op.pinned && !has) this.data.pinnedDirs = [dir, ...this.data.pinnedDirs];
-        if (!op.pinned && has) this.data.pinnedDirs = this.data.pinnedDirs.filter((d) => d !== dir);
+        if (!op.pinned && has) this.data.pinnedDirs = this.data.pinnedDirs.filter((d) => normalizeDirKey(d) !== key);
         this.save(true);
         return { ok: true };
       }
@@ -315,16 +328,18 @@ export class WorkspaceStore {
         }
         if (Array.isArray(op.pinnedDirs)) {
           for (const d of op.pinnedDirs) {
-            if (d && !this.data.pinnedDirs.includes(d)) {
-              this.data.pinnedDirs.push(d);
+            const key = normalizeDirKey(d);
+            if (key && !this.data.pinnedDirs.some((x) => normalizeDirKey(x) === key)) {
+              this.data.pinnedDirs.push(d.trim());
               changed = true;
             }
           }
         }
         if (Array.isArray(op.recentDirs)) {
           for (const d of op.recentDirs) {
-            if (d && !this.data.recentDirs.includes(d) && this.data.recentDirs.length < 12) {
-              this.data.recentDirs.push(d);
+            const key = normalizeDirKey(d);
+            if (key && !this.data.recentDirs.some((x) => normalizeDirKey(x) === key) && this.data.recentDirs.length < 12) {
+              this.data.recentDirs.push(d.trim());
               changed = true;
             }
           }
