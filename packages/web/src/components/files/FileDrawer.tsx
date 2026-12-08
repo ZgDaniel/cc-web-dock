@@ -5,10 +5,68 @@ import {
   downloadFile, downloadZip, fetchFileArtifacts, fetchFileList, fetchFileRoots,
   formatFileSize, triggerBrowserDownload, uploadFile, type TransferProgress,
 } from "../../lib/file-transfer";
+import { findActiveRootId, normalizeJumpPath, normalizePathKey, shortDirLabel } from "../../lib/path-utils";
 import { useStore } from "../../state/store";
 import FilePreviewModal, { type PreviewTarget } from "./FilePreviewModal";
 
 type Tab = "artifacts" | "browse" | "uploads";
+
+/** 判断根目录项是否为 Windows 盘符快捷项 */
+export function isDriveFileRoot(root: Pick<FileRoot, "id">): boolean {
+  return root.id.startsWith("drive:");
+}
+
+/**
+ * 过滤并分组「工作区目录」展示用的根目录：
+ * - 彻底剔除 uploads 与 artifact_dir，仅保留 cwd 与 work（含 Windows 盘符）；
+ * - 按跨平台规范路径去重；
+ * - 常规工作区目录（cwd / work）在前，Windows 盘符（drive:）按盘符顺序排在后。
+ */
+export function partitionBrowseRoots(roots: ReadonlyArray<FileRoot>): {
+  all: FileRoot[];
+  dirRoots: FileRoot[];
+  driveRoots: FileRoot[];
+} {
+  const seen = new Set<string>();
+  const dirRoots: FileRoot[] = [];
+  const driveRoots: FileRoot[] = [];
+  for (const r of roots) {
+    if (r.kind !== "cwd" && r.kind !== "work") continue;
+    const key = normalizePathKey(r.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (isDriveFileRoot(r)) {
+      driveRoots.push(r);
+    } else {
+      dirRoots.push(r);
+    }
+  }
+  driveRoots.sort((a, b) => shortDirLabel(a.path).localeCompare(shortDirLabel(b.path)));
+  return {
+    all: [...dirRoots, ...driveRoots],
+    dirRoots,
+    driveRoots,
+  };
+}
+
+/** 仅返回过滤后的工作区根目录扁平列表（常规目录在前，Windows 盘符在后） */
+export function filterBrowseRoots(roots: ReadonlyArray<FileRoot>): FileRoot[] {
+  return partitionBrowseRoots(roots).all;
+}
+
+/**
+ * 挑选「工作区目录」默认初始根目录：
+ * 仅从过滤后的工作区目录中选取，优先 cwd，其次首个常规 work，最后才是 Windows 盘符；
+ * 绝不回退到 uploads 或 artifact_dir。
+ */
+export function pickDefaultBrowseRoot(roots: ReadonlyArray<FileRoot>): FileRoot | undefined {
+  const { dirRoots, driveRoots } = partitionBrowseRoots(roots);
+  return (
+    dirRoots.find((r) => r.kind === "cwd")
+    ?? dirRoots.find((r) => r.kind === "work")
+    ?? driveRoots[0]
+  );
+}
 
 function scopeBadge(a: ArtifactItem): string {
   if (a.scope === "cwd") return `项目 · ${a.dirLabel}`;
@@ -81,7 +139,7 @@ export default function FileDrawer({ sessionId, client, onClose, onAttachPath }:
       setRoots(rootsRes.roots);
       setAllowAnyDir(rootsRes.allowAnyDir);
       setRemoteArtifacts(artList);
-      const firstBrowse = rootsRes.roots.find((r) => r.kind === "cwd") ?? rootsRes.roots.find((r) => r.kind !== "uploads") ?? rootsRes.roots[0];
+      const firstBrowse = pickDefaultBrowseRoot(rootsRes.roots);
       if (firstBrowse && !curPath) await loadDir(firstBrowse.path, false);
       const upRoot = rootsRes.roots.find((r) => r.kind === "uploads");
       if (upRoot) await loadDir(upRoot.path, true);
@@ -175,10 +233,20 @@ export default function FileDrawer({ sessionId, client, onClose, onAttachPath }:
     }
   }
 
+  const { all: browseRoots, dirRoots, driveRoots } = useMemo(() => partitionBrowseRoots(roots), [roots]);
+  const activeRootId = useMemo(() => findActiveRootId(curPath, browseRoots), [curPath, browseRoots]);
+
   function jumpToDir(dir: string) {
     setTab("browse");
     setSelected(new Set());
     void loadDir(dir, false);
+  }
+
+  function jumpCustomPath() {
+    const target = normalizeJumpPath(customPath);
+    if (!target) return;
+    setSelected(new Set());
+    void loadDir(target, false);
   }
 
   return (
@@ -270,21 +338,37 @@ export default function FileDrawer({ sessionId, client, onClose, onAttachPath }:
 
           {tab === "browse" && (
             <>
-              <div className="root-chips">
-                {roots.filter((r) => r.kind !== "uploads").map((r) => (
-                  <button key={r.id} type="button"
-                    className={curPath.toLowerCase() === r.path.toLowerCase() ? "btn btn-primary root-chip" : "btn root-chip"}
-                    onClick={() => { setSelected(new Set()); void loadDir(r.path, false); }}>
-                    {r.label}
-                  </button>
-                ))}
-              </div>
+              {dirRoots.length > 0 && (
+                <div className="root-chips">
+                  {dirRoots.map((r) => (
+                    <button key={r.id} type="button"
+                      title={r.path}
+                      className={r.id === activeRootId ? "btn btn-primary root-chip" : "btn root-chip"}
+                      onClick={() => { setSelected(new Set()); void loadDir(r.path, false); }}>
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {driveRoots.length > 0 && (
+                <div className="root-chips drive-chips" aria-label="Windows 逻辑磁盘">
+                  <span className="muted drive-chips-label">磁盘</span>
+                  {driveRoots.map((r) => (
+                    <button key={r.id} type="button"
+                      title={r.path}
+                      className={r.id === activeRootId ? "btn btn-primary root-chip root-chip-drive" : "btn root-chip root-chip-drive"}
+                      onClick={() => { setSelected(new Set()); void loadDir(r.path, false); }}>
+                      {shortDirLabel(r.path) || r.label}
+                    </button>
+                  ))}
+                </div>
+              )}
               {allowAnyDir && (
                 <div className="row path-jump-row">
                   <input className="text-input" placeholder="输入本机绝对路径" value={customPath}
                     onChange={(e) => setCustomPath(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && customPath.trim()) void loadDir(customPath.trim(), false); }} />
-                  <button type="button" className="btn mini-action" onClick={() => { if (customPath.trim()) void loadDir(customPath.trim(), false); }}>前往</button>
+                    onKeyDown={(e) => { if (e.key === "Enter") jumpCustomPath(); }} />
+                  <button type="button" className="btn mini-action" onClick={jumpCustomPath}>前往</button>
                 </div>
               )}
               <div className="dir-bar">
@@ -295,7 +379,15 @@ export default function FileDrawer({ sessionId, client, onClose, onAttachPath }:
                 )}
               </div>
               <div className="file-list">
-                {entries.length === 0 && <p className="muted" style={{ padding: "12px 4px" }}>空目录或暂无内容。</p>}
+                {entries.length === 0 && (
+                  <p className="muted" style={{ padding: "12px 4px" }}>
+                    {!curPath && browseRoots.length === 0
+                      ? (allowAnyDir
+                        ? "当前未配置工作区目录，可在上方输入本机绝对路径前往浏览。"
+                        : "暂无可浏览的工作区目录。")
+                      : "空目录或暂无内容。"}
+                  </p>
+                )}
                 {entries.map((ent) => (
                   <div key={ent.path} className="file-row">
                     <label className="file-check">

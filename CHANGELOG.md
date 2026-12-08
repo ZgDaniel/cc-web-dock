@@ -21,6 +21,7 @@
 - 新增 `agy` `ask_question` 手机/网页交互问答卡片，支持单选、多选、自定义输入与多题串联回写 PTY 按键，并与电脑终端双向抢答实时同步。
 - 多 API 渠道切换器（`profiles/*.cfg`）与快捷指令凭据管理（默认 `~/.config/cc-web-dock/dev.json`，支持 `CLAUDEDOCK_DEV_CONFIG_PATH` 覆盖与原子写入）。
 - 全新双栏 Web 工作台：4 套内置主题、代码语法高亮、HTML/SVG 沙箱预览、上下文窗口水位展示，并新增 Windows 逻辑盘符根浏览、新建会话/目录选择手动路径跳转以及桌面端实时终端鼠标滚轮/触控板逐行翻页。
+- 文件抽屉「工作区目录」精简：移除外部目录平铺项，仅保留当前项目目录、常用工作目录与 Windows 盘符分组，并支持进入子目录时保持所属根目录高亮与完整路径提示。
 
 ### 检查更新与自动升级
 
@@ -28,3 +29,4 @@
 - 设置页内置 Web 前端 / Hub 服务端 / 本机 Agent 三端实时版本看板，支持每日首次静默检查、设置入口红点提醒、更新说明折叠展开，以及 Agent 离线时的三级远端检查降级（同源 Hub `/updates/` → GitHub Release `latest.json` → GitHub Releases API）。
 - 实现 Windows 与 Linux 双端受控的网页一键升级本机 Agent（`update.check` / `update.apply` / `update.state`）：仅使用主机本地配置的仓库与镜像（忽略前端外部 URL）、强制 SHA-256 校验、同卷暂存并执行 `--version` 冒烟预检、自动备份与多文件事务替换、detached `__finish-update` 交接防自杀重启，启动或健康探测失败自动全量回滚且不中断活跃会话。
 - 强化 Hub `/updates/` 白名单中转（`latest.json` 支持已配对浏览器只读访问，二进制下载严格校验 `DEVICE_TOKEN`），新增 Linux 服务端一键原子更新脚本 `deploy/update-hub.sh`（支持全量升级与 `--web-only`、自动备份、`/healthz` 探测与失败回滚）。
+- 守护进程重启期保护与服务加固：延迟清理孤立临时运行目录以避开活跃会话重连窗口、Hub 静态服务对 `/version.json` 强制禁用缓存（`no-cache, no-store, must-revalidate`），以及 systemd 模板补齐 `KillMode=process` 保护活跃会话子进程。

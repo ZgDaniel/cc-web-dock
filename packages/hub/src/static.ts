@@ -42,6 +42,7 @@ export function serveStatic(webRoot: string, urlPath: string): Response | null {
   }
   const headers: Record<string, string> = { "Content-Type": MIME[extname(full)] ?? "application/octet-stream" };
   if (rel.startsWith("/assets/")) headers["Cache-Control"] = "public, max-age=31536000, immutable";
+  else if (rel === "/version.json") headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
   // 首页与 Service Worker 每次都向服务器确认，保证发布新版后能更新
   else if (rel === "/index.html" || rel === "/sw.js") headers["Cache-Control"] = "no-cache";
   return withSecurityHeaders(new Response(readFileSync(full), { headers }));

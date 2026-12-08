@@ -37,13 +37,17 @@ test("SPA 回退与 assets 缓存", async () => {
   const miss = await fetch(`${hub.url}/nope.js`);
   expect(miss.status).toBe(404);
 });
-test("P17-S1：首页与 sw.js 带 no-cache（发布新版后能更新）", async () => {
+test("P17-S1：首页与 sw.js 带 no-cache，version.json 禁缓存（发布新版后能更新）", async () => {
   writeFileSync(join(webRoot, "sw.js"), "/* sw */");
+  writeFileSync(join(webRoot, "version.json"), JSON.stringify({ version: APP_VERSION }));
   for (const p of ["/", "/index.html", "/sessions/abc", "/sw.js"]) {
     const r = await fetch(`${hub.url}${p}`);
     expect(r.status).toBe(200);
     expect(r.headers.get("cache-control")).toBe("no-cache");
   }
+  const ver = await fetch(`${hub.url}/version.json`);
+  expect(ver.status).toBe(200);
+  expect(ver.headers.get("cache-control")).toBe("no-cache, no-store, must-revalidate");
 });
 test("DEVICE_TOKEN 缺失时 createHub 抛错且主进程退出码 2", async () => {
   expect(() => createHub({ port: 0, host: "127.0.0.1", dataDir, webRoot, deviceToken: "" })).toThrow();

@@ -60,7 +60,7 @@ for (const [name, spawn] of backends) {
   });
 }
 
-test.skipIf(!CONPTY_DIR)("新版 ConPTY：暗淡、同步刷新、超链接、波浪下划线原样保留；工作目录、环境变量、含空格与引号的参数正确传入", async () => {
+test.skipIf(process.platform !== "win32" || !CONPTY_DIR)("新版 ConPTY：暗淡、同步刷新、超链接、波浪下划线原样保留；工作目录、环境变量、含空格与引号的参数正确传入", async () => {
   const dir = mkdtempSync(join(tmpdir(), "cd pty "));
   const script = join(dir, "child.js");
   writeFileSync(script, [

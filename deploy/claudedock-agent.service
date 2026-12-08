@@ -10,6 +10,8 @@ User=claudedock
 Environment="CLAUDEDOCK_HOME=/home/claudedock/.claudedock"
 Environment="PATH=/home/claudedock/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/home/claudedock/.local/bin/claudedock daemon
+# 仅停止 daemon 主进程，保留已运行的 tmux / 会话子进程，确保升级或重启后会话可自动重连
+KillMode=process
 Restart=always
 RestartSec=3
 

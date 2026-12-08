@@ -69,7 +69,6 @@ export async function startDaemon(opts: { home?: string; config?: DockConfig; co
   let cfgMtime = configMtime(home);
   const identity = ensureIdentity(home);
   try { writeAccessUrl(home, cfg, identity); } catch { /* ignore */ }
-  try { cleanupOrphanRuns(home, new Set<string>()); } catch { /* ignore */ }
   const watchdog = new Watchdog(opts.watchdogDelayMs !== undefined ? { delayMs: opts.watchdogDelayMs } : {});
   let hubLink: HubLink;
   let launcher: Launcher;
@@ -310,10 +309,19 @@ export async function startDaemon(opts: { home?: string; config?: DockConfig; co
   try { channels.apply(cfg); } catch (e) { log("warn", "daemon", "channels apply failed", { error: String(e).slice(0, 160) }); }
   const configTimer = opts.config ? null : setInterval(() => { try { refreshConfig(); } catch { /* ignore */ } }, opts.configPollMs ?? 3000);
   (configTimer as unknown as { unref?: () => void } | null)?.unref?.();
+  // 延迟清理孤儿 state/run/<sessionId>/，给重启前存活的 tmux/宿主会话留出重连窗口，避免误删活跃会话目录
+  const orphanCleanupTimer = setTimeout(() => {
+    try {
+      const activeIds = new Set(registry.listSessions().map((s) => s.sessionId));
+      cleanupOrphanRuns(home, activeIds);
+    } catch { /* ignore */ }
+  }, 20_000);
+  (orphanCleanupTimer as unknown as { unref?: () => void }).unref?.();
   log("info", "daemon", "started", { port: claimed.port, pid: process.pid });
   return {
     alreadyRunning: false, home, port: claimed.port, url: claimed.url, registry, hubLink, watchdog, launcher, channels, files, workspace,
     stop: () => {
+      clearTimeout(orphanCleanupTimer);
       if (configTimer) clearInterval(configTimer);
       try { files.dispose(); } catch { /* ignore */ }
       try { channels?.stop(); } catch { /* ignore */ }
