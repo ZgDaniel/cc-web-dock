@@ -1,8 +1,10 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { KeySpec } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
+import { formatSendFailureNote, INPUT_SEND_TIMEOUT_MS } from "../../lib/input-state";
 import { NO_MODS, PC_PAGE_1, PC_PAGE_2, SHORTCUTS, buildKeySpec, modsAfterKey, type Mods, type PcKey } from "../../lib/keyboard";
+import { isTransportReady, useStore } from "../../state/store";
 
 type Tab = "ime" | "shortcut" | "pc";
 
@@ -20,26 +22,64 @@ export default function KeyboardPanel({ sessionId, client, onClose, ime }: {
   /** 对话模式的"输入法"页内容（对话输入框）；不传则为终端模式的打字发送行 */
   ime?: ReactNode;
 }) {
+  const state = useStore();
+  const transportReady = isTransportReady(state);
   const [tab, setTab] = useState<Tab>(ime ? "ime" : "shortcut");
   const [mods, setMods] = useState<Mods>({ ...NO_MODS });
   const [combo, setCombo] = useState(false);
   const [page, setPage] = useState<1 | 2>(1);
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
+  const [sending, setSending] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
   const longRef = useRef<{ fired: boolean; timer: ReturnType<typeof setTimeout> | null }>({ fired: false, timer: null });
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
   function sendKeys(keys: KeySpec[]) {
-    void client.request({ type: "input.keys", v: 1, reqId: newReqId(), sessionId, keys });
+    if (!transportReady) {
+      setNote("网络重连中，暂无法发送按键");
+      return;
+    }
+    void client.request({ type: "input.keys", v: 1, reqId: newReqId(), sessionId, keys }, INPUT_SEND_TIMEOUT_MS);
   }
   async function sendText(submit: boolean) {
+    if (sendingRef.current) return;
+    if (!transportReady) {
+      setNote("网络重连中，内容已保留，恢复后请重试");
+      return;
+    }
     const v = text;
     if (!v) { if (submit) sendKeys(["enter"]); return; }
-    const r = await client.request({ type: "input.text", v: 1, reqId: newReqId(), sessionId, text: v, submit, force: true });
-    if (r.ok) { setText(""); setNote(""); } else setNote(r.message ?? `发送失败（${r.code ?? "unknown"}）`);
+    sendingRef.current = true;
+    setSending(true);
+    setNote("");
+    try {
+      const r = await client.request(
+        { type: "input.text", v: 1, reqId: newReqId(), sessionId, text: v, submit, force: true },
+        INPUT_SEND_TIMEOUT_MS,
+      );
+      if (!mountedRef.current) return;
+      if (r.ok) {
+        setText("");
+        setNote("");
+      } else {
+        setNote(formatSendFailureNote(r));
+      }
+    } finally {
+      if (mountedRef.current) {
+        sendingRef.current = false;
+        setSending(false);
+      }
+    }
   }
   function pressPc(k: PcKey) {
-    if (!k.key) return;
+    if (!k.key || !transportReady) return;
     sendKeys([buildKeySpec(k.key, mods, k.shifted)]);
     setMods(modsAfterKey(mods, combo));
   }
@@ -59,25 +99,36 @@ export default function KeyboardPanel({ sessionId, client, onClose, ime }: {
         <div className="kb-ime">
           {/* P18-S10：用 textarea（与对话输入框一致）——浏览器不会对它弹出密码/信用卡/地址自动填充栏 */}
           <div className="kb-ime-row">
-            <textarea ref={inputRef} className="kb-ime-input" rows={1} value={text} placeholder="回车发送；长按发送键只输入不回车" enterKeyHint="send"
+            <textarea ref={inputRef} className="kb-ime-input" rows={1} value={text} disabled={sending} placeholder={transportReady ? "回车发送，长按仅输入" : "网络重连中…"} enterKeyHint="send"
               autoFocus autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} name="cd-terminal-text" data-form-type="other"
-              onChange={(e) => setText(e.target.value.replace(/\r?\n/g, ""))}
+              onChange={(e) => { if (!sendingRef.current) setText(e.target.value.replace(/\r?\n/g, "")); }}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void sendText(true); } }} />
             <button type="button" className="btn btn-primary kb-send" aria-label="发送（长按只输入）"
+              disabled={!transportReady || sending}
               onContextMenu={(e) => e.preventDefault()}
-              onPointerDown={() => { longRef.current = { fired: false, timer: setTimeout(() => { longRef.current.fired = true; void sendText(false); }, 500) }; }}
-              onPointerUp={() => { const l = longRef.current; if (l.timer) clearTimeout(l.timer); l.timer = null; if (!l.fired) void sendText(true); }}
+              onPointerDown={() => {
+                if (!transportReady || sendingRef.current) return;
+                longRef.current = { fired: false, timer: setTimeout(() => { longRef.current.fired = true; void sendText(false); }, 500) };
+              }}
+              onPointerUp={() => {
+                const l = longRef.current;
+                if (l.timer) clearTimeout(l.timer);
+                l.timer = null;
+                if (!l.fired && transportReady && !sendingRef.current) void sendText(true);
+              }}
               onPointerLeave={() => { const l = longRef.current; if (l.timer) { clearTimeout(l.timer); l.timer = null; l.fired = true; } }}
-              onPointerCancel={() => { const l = longRef.current; if (l.timer) { clearTimeout(l.timer); l.timer = null; l.fired = true; } }}>发送</button>
+              onPointerCancel={() => { const l = longRef.current; if (l.timer) { clearTimeout(l.timer); l.timer = null; l.fired = true; } }}>
+              {sending ? "发送中…" : "发送"}
+            </button>
           </div>
-          {note && <div className="muted kb-note">{note}</div>}
+          {note && <div className="muted kb-note" role="status">{note}</div>}
         </div>
       )}
 
       {tab === "shortcut" && (
         <div className="kb-grid kb-shortcuts">
           {SHORTCUTS.map((s) => (
-            <button key={s.label} type="button" className="kb-key kb-shortcut" aria-label={s.label} title={s.hint} onClick={() => sendKeys([s.spec])}>
+            <button key={s.label} type="button" className="kb-key kb-shortcut" aria-label={s.label} title={s.hint} disabled={!transportReady} onClick={() => sendKeys([s.spec])}>
               <span className="kb-key-main">{s.label}</span>
             </button>
           ))}
@@ -97,7 +148,7 @@ export default function KeyboardPanel({ sessionId, client, onClose, ime }: {
           {(page === 1 ? PC_PAGE_1 : PC_PAGE_2).map((row, i) => (
             <div key={i} className="kb-row">
               {row.map((k, j) => k.key
-                ? <button key={j} type="button" className="kb-key" style={k.wide ? { flex: k.wide } : undefined} aria-label={k.label} onClick={() => pressPc(k)}>
+                ? <button key={j} type="button" className="kb-key" style={k.wide ? { flex: k.wide } : undefined} aria-label={k.label} disabled={!transportReady} onClick={() => pressPc(k)}>
                     {page === 1 && /^[A-Z]$/.test(k.label) && !mods.shift ? k.label.toLowerCase() : k.label}
                   </button>
                 : <span key={j} className="kb-gap" />)}

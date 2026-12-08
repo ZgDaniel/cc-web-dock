@@ -90,6 +90,8 @@ export interface WebState {
   update: UpdateState;
 }
 
+export type AppState = WebState;
+
 export const initialState: WebState = {
   conn: "idle", deviceId: null, browserId: null, deviceOnline: false, hubVersion: null, authError: null, lastError: null,
   device: null, sessions: {}, sessionOrder: [], blocks: {}, lastSeq: {}, states: {},
@@ -97,6 +99,11 @@ export const initialState: WebState = {
   workspace: null, profiles: [], profileModels: {}, devConfigResult: null, channels: null, channelBindCode: null,
   update: initialUpdateState,
 };
+
+/** 单一权威传输可用态：仅当 WebSocket 已连通且工作主机在线时允许发送与交互 */
+export function isTransportReady(state: Pick<WebState, "conn" | "deviceOnline">): boolean {
+  return state.conn === "open" && state.deviceOnline;
+}
 
 /** 派生判断：是否应在侧栏设置入口显示更新红点（存在已部署新版待刷新，或三端任一端发现新版本） */
 export function hasUpdateIndicator(state: Pick<WebState, "hubVersion" | "device" | "update">): boolean {

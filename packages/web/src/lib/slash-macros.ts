@@ -146,6 +146,7 @@ export function useMacroConfig(): SlashMacroConfig {
   return useSyncExternalStore(
     (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     () => state,
+    () => state,
   );
 }
 
@@ -261,13 +262,68 @@ export function expandSlashMacro(raw: string): { matched: true; cmd: string; exp
   };
 }
 
+const PASTED_TAG_DETECT_RE = /<\/?pasted_content(?:\s+[^>]*)?>/i;
+const PASTED_OPEN_LINE_RE = /^[ \t]*<pasted_content\b[^>]*>[ \t]*(?:\r?\n|$)/gim;
+const PASTED_CLOSE_LINE_RE = /^[ \t]*<\/pasted_content(?:\s+[^>]*)?>[ \t]*(?:\r?\n|$)/gim;
+const PASTED_INLINE_RE = /<pasted_content\b[^>]*>|<\/pasted_content(?:\s+[^>]*)?>/gi;
+
+/**
+ * 剥离 Claude Code 在终端粘贴多行文本时自动包裹的 `<pasted_content ...>` 与 `</pasted_content ...>` 标签
+ * （含闭合标签带属性的形态，如 `</pasted_content id="fbba">`），并去除首尾因标签残留的空行。
+ */
+export function stripPastedContentTags(text: string): string {
+  if (!text || !PASTED_TAG_DETECT_RE.test(text)) return text;
+  return text
+    .replace(PASTED_OPEN_LINE_RE, "")
+    .replace(PASTED_CLOSE_LINE_RE, "")
+    .replace(PASTED_INLINE_RE, "")
+    .replace(/^(?:[ \t]*\r?\n)+/, "")
+    .replace(/(?:\r?\n[ \t]*)+$/, "");
+}
+
+export interface ParsedMacroDisplay {
+  cmd: string;
+  summary: string;
+  body: string;
+  attachments?: string[];
+}
+
+const UPLOAD_HEADER_RE = /^\[已上传文件[^\]]*\][ \t]*\r?\n((?:[ \t]*-[ \t]+[^\r\n]+(?:\r?\n|$))+)(?:[ \t]*\r?\n)?([\s\S]*)$/;
+const MACRO_SINGLE_LINE_RE = /^\[快捷指令[ \t]+(\/[a-zA-Z0-9_-]+)\][ \t]*([^\r\n]*)\r?\n[ \t]*\r?\n([\s\S]+)$/;
+const MACRO_MULTI_LINE_RE = /^\[快捷指令[ \t]+(\/[a-zA-Z0-9_-]+)\][ \t]*([\s\S]*?)\r?\n[ \t]*\r?\n([\s\S]+)$/;
+const MACRO_SINGLE_NL_FALLBACK_RE = /^\[快捷指令[ \t]+(\/[a-zA-Z0-9_-]+)\][ \t]*([^\r\n]*)\r?\n([\s\S]+)$/;
+
 /** 解析用户消息气泡中的快捷指令展开内容，用于气泡简洁折叠展示 */
-export function parseMacroDisplay(text: string): { cmd: string; summary: string; body: string } | null {
-  const m = /^\[快捷指令 (\/[a-zA-Z0-9_-]+)\][ \t]*([^\n]*)\r?\n\r?\n([\s\S]+)$/.exec(text);
+export function parseMacroDisplay(text: string): ParsedMacroDisplay | null {
+  const cleaned = stripPastedContentTags(text).replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
+  if (!cleaned) return null;
+
+  let attachments: string[] | undefined;
+  let rest = cleaned;
+  const uploadMatch = UPLOAD_HEADER_RE.exec(rest);
+  if (uploadMatch) {
+    const items = (uploadMatch[1] ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^[ \t]*-[ \t]+/, "").trim())
+      .filter(Boolean);
+    if (items.length > 0) {
+      attachments = items;
+      rest = (uploadMatch[2] ?? "").replace(/^(?:[ \t]*\r?\n)+/, "");
+    }
+  }
+
+  const m = MACRO_SINGLE_LINE_RE.exec(rest)
+    ?? MACRO_MULTI_LINE_RE.exec(rest)
+    ?? MACRO_SINGLE_NL_FALLBACK_RE.exec(rest);
   if (!m) return null;
+
+  const body = (m[3] ?? "").trim();
+  if (!body) return null;
+
   return {
     cmd: m[1] ?? "",
     summary: (m[2] ?? "").trim(),
-    body: (m[3] ?? "").trim(),
+    body,
+    ...(attachments?.length ? { attachments } : {}),
   };
 }

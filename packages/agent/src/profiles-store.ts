@@ -373,20 +373,11 @@ export function prepareAgyProfileLaunch(runDirPath: string, profile: StoredProfi
 
 /**
  * 为未选 API 渠道的 agy（Google OAuth 默认登录态）写出隔离 agy-settings.json，
- * 注入 altScreenMode: "default" 防止 Windows ConPTY 备用屏幕模式下画面错乱/丢回滚。
+ * 仅写入纯净的 altScreenMode: "default" 作为会话级叠加覆盖（不读取 ~/.gemini/settings.json，
+ * 避免混入 Gemini CLI 的未知字段如 security 导致 agy 严格校验报错秒退）。
  */
-export function writeAgyDefaultSettings(runDirPath: string, baseSettingsPath?: string): string {
-  let base: Record<string, unknown> = {};
-  if (baseSettingsPath && existsSync(baseSettingsPath)) {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(baseSettingsPath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        base = parsed as Record<string, unknown>;
-      }
-    } catch { /* ignore */ }
-  }
-  const cfgObj: Record<string, unknown> = {
-    ...base,
+export function writeAgyDefaultSettings(runDirPath: string): string {
+  const cfgObj = {
     altScreenMode: "default",
   };
   const settingsPath = join(runDirPath, "agy-settings.json");

@@ -6,10 +6,18 @@ import { enterSubmitted } from "../../lib/format";
 import { formatFileSize, formatUploadPromptText, uploadFile } from "../../lib/file-transfer";
 import { confirmDialog } from "../../lib/dialog";
 import { compressImageFile } from "../../lib/image-compress";
+import {
+  canSubmitInput,
+  executeInputSend,
+  INPUT_SEND_TIMEOUT_MS,
+  resolveInputPlaceholder,
+} from "../../lib/input-state";
 import { usePrefs } from "../../lib/settings";
 import { filterSlashCommands, SLASH_COMMANDS } from "../../lib/slash-commands";
 import { expandSlashMacro, useMacroConfig } from "../../lib/slash-macros";
-import { useStore } from "../../state/store";
+import { isTransportReady, useStore } from "../../state/store";
+
+export { canSubmitInput, resolveInputPlaceholder };
 
 export interface AttachedFileItem {
   id: string;
@@ -63,15 +71,24 @@ export default function InputBar({
   const state = useStore();
   const prefs = usePrefs();
   const macroConfig = useMacroConfig();
+  const transportReady = isTransportReady(state);
   const phase = state.states[sessionId]?.phase;
   const running = phase === "thinking" || phase === "tool" || phase === "compacting";
   const [text, setText] = useState("");
   const [note, setNote] = useState("");
+  const [sending, setSending] = useState(false);
   const [attachments, setAttachments] = useState<AttachedFileItem[]>([]);
   const [slashIdx, setSlashIdx] = useState(0);
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const shiftEnter = useRef(false);
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const slashMatches = useMemo(() => filterSlashCommands(text, engine, macroConfig.macros), [text, engine, macroConfig.macros]);
   const slashOpen = slashMatches.length > 0;
@@ -177,65 +194,73 @@ export default function InputBar({
   const readyFiles = attachments.filter((a) => a.status === "ready" && a.path);
 
   async function send(force = false, value?: string) {
-    if (waking) return;
-    if (uploading) { setNote("文件正在上传，请等待上传完成后再发送…"); return; }
-    if (hasFailed) { setNote("有附件上传失败，请先点击「重试」或移除失败附件"); return; }
-    const raw = (value ?? text).trimEnd();
-    if (!raw.trim() && readyFiles.length === 0) return;
-
-    // 方式 B：冷会话直接输入发消息，自动先原位唤醒终端并等待就绪，再发送本条消息
-    if (sleeping && onWakeBeforeSend) {
-      setNote("正在唤醒会话并恢复上下文，请稍候…");
-      const woke = await onWakeBeforeSend();
-      if (!woke) {
+    if (sendingRef.current) return;
+    const hasReadyFiles = readyFiles.length > 0;
+    const outcome = await executeInputSend({
+      rawText: value ?? text,
+      hasReadyFiles,
+      transportReady,
+      waking: Boolean(waking),
+      sleeping: Boolean(sleeping),
+      uploading,
+      hasFailedAttachments: hasFailed,
+      force,
+      isMounted: () => mountedRef.current,
+      onWakeBeforeSend,
+      buildPayload: (raw) => {
+        const macro = expandSlashMacro(raw);
+        const bodyText = macro.matched ? macro.expanded : raw;
+        const payload = hasReadyFiles
+          ? formatUploadPromptText(readyFiles.map((f) => ({ path: f.path!, size: f.size, mime: f.mime })), bodyText)
+          : bodyText;
+        return { payload, macroMatched: macro.matched };
+      },
+      sendRequest: (payload, forceFlag) => client.request(
+        {
+          type: "input.text",
+          v: 1,
+          reqId: newReqId(),
+          sessionId,
+          text: payload,
+          ...(forceFlag ? { force: true } : {}),
+        },
+        INPUT_SEND_TIMEOUT_MS,
+      ),
+      onSendingChange: (next) => {
+        sendingRef.current = next;
+        setSending(next);
+      },
+      onNote: setNote,
+      onCommitted: (raw, macroMatched) => {
+        setText("");
+        setAttachments([]);
         setNote("");
-        return;
-      }
-      setNote("");
-    }
-
-    const macro = expandSlashMacro(raw);
-    const bodyText = macro.matched ? macro.expanded : raw;
-    const payload = readyFiles.length > 0
-      ? formatUploadPromptText(readyFiles.map((f) => ({ path: f.path!, size: f.size, mime: f.mime })), bodyText)
-      : bodyText;
-    const keptAttachments = [...attachments];
-    setText("");
-    setAttachments([]);
-    requestAnimationFrame(autoGrow);
-
-    const r = await client.request({
-      type: "input.text",
-      v: 1,
-      reqId: newReqId(),
-      sessionId,
-      text: payload,
-      ...(force ? { force: true } : {}),
-    });
-    if (r.ok) {
-      setNote("");
-      const trimmed = raw.trim();
-      if (!macro.matched && readyFiles.length === 0 && trimmed.startsWith("/")) {
-        const bare = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
-        const meta = SLASH_COMMANDS.find((c) => c.cmd === bare);
-        if (trimmed === "/" || meta?.interactive) {
-          onSlashInteractive();
+        requestAnimationFrame(() => {
+          const el = ref.current;
+          if (el) el.style.height = "";
+          autoGrow();
+        });
+        const trimmed = raw.trim();
+        if (!macroMatched && !hasReadyFiles && trimmed.startsWith("/")) {
+          const bare = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+          const meta = SLASH_COMMANDS.find((c) => c.cmd === bare);
+          if (trimmed === "/" || meta?.interactive) {
+            onSlashInteractive();
+          }
         }
-      }
-      return;
-    }
-    setText(raw);
-    setAttachments(keptAttachments);
-    if (r.code === "pc_typing" && !force) {
+      },
+    });
+
+    if (outcome.status === "pc_typing" && mountedRef.current) {
       const ok = await confirmDialog({
         title: "终端正在输入",
         message: "检测到服务器终端刚刚有键盘输入，仍要强制发送这条消息吗？",
         confirmText: "仍然发送",
       });
-      if (ok) void send(true, raw);
-      return;
+      if (ok && mountedRef.current) {
+        void send(true, outcome.raw);
+      }
     }
-    setNote(r.message ?? `发送失败（${r.code ?? "unknown"}）`);
   }
 
   const sendRef = useRef(send);
@@ -260,12 +285,26 @@ export default function InputBar({
   }, []);
 
   async function stop() {
+    if (!transportReady) return;
     await client.request({ type: "input.keys", v: 1, reqId: newReqId(), sessionId, keys: ["esc"] });
   }
 
-  const canSend = !waking && !uploading && !hasFailed && (!!text.trim() || readyFiles.length > 0);
+  const canSend = canSubmitInput({
+    transportReady,
+    sending,
+    waking: Boolean(waking),
+    uploading,
+    hasFailedAttachments: hasFailed,
+    hasText: text.trim().length > 0,
+    hasReadyFiles: readyFiles.length > 0,
+  });
   const mobileNewline = prefs.mobileEnterNewline && isTouchMobile();
-  const engineLabel = engine === "agy" ? "agy" : "Claude";
+  const placeholder = resolveInputPlaceholder({
+    transportReady,
+    waking: Boolean(waking),
+    sleeping: Boolean(sleeping),
+    hasReadyFiles: readyFiles.length > 0,
+  });
 
   return (
     <div className="input-bar">
@@ -298,7 +337,7 @@ export default function InputBar({
             <button
               type="button"
               className="btn mini-action"
-              disabled={waking || !state.deviceOnline}
+              disabled={!transportReady || waking || sending}
               onClick={onWakeOnly}
             >
               {waking ? "唤醒中…" : "仅唤醒"}
@@ -341,13 +380,13 @@ export default function InputBar({
         }}
       />
 
-      <div className="input-shell">
+      <div className={`input-shell${sending ? " is-sending" : ""}`}>
         <button
           type="button"
           className="btn attach-btn"
           aria-label="上传图片或文件"
           title={sleeping ? "请先唤醒会话后再上传附件" : "上传图片或文件（支持拖拽与剪贴板粘贴）"}
-          disabled={!state.deviceOnline || sleeping || waking}
+          disabled={!transportReady || sleeping || waking || sending}
           onClick={() => fileInputRef.current?.click()}
         >
           📎
@@ -370,15 +409,11 @@ export default function InputBar({
           className="input-text"
           rows={1}
           value={text}
-          placeholder={
-            sleeping
-              ? (waking ? "正在唤醒会话，请稍候…" : `会话已休眠 · 直接发送消息给 ${engineLabel} 将自动唤醒…`)
-              : readyFiles.length > 0
-                ? `输入处理要求（留空让 ${engineLabel} 自动分析）…`
-                : `发送消息给 ${engineLabel}，输入 / 查看命令…`
-          }
+          disabled={sending || Boolean(waking)}
+          placeholder={placeholder}
           enterKeyHint={mobileNewline ? "enter" : "send"}
           onPaste={(e) => {
+            if (sending || waking || !transportReady) return;
             const pastedFiles = Array.from(e.clipboardData?.files ?? []);
             if (pastedFiles.length > 0) {
               e.preventDefault();
@@ -386,6 +421,7 @@ export default function InputBar({
             }
           }}
           onChange={(e) => {
+            if (sendingRef.current || waking) return;
             const next = e.target.value;
             const wasShiftEnter = shiftEnter.current;
             shiftEnter.current = false;
@@ -434,12 +470,18 @@ export default function InputBar({
         />
 
         {running && !sleeping && (
-          <button type="button" className="btn btn-danger send-btn" title="发送 Esc 中断当前输出" onClick={() => void stop()}>
+          <button
+            type="button"
+            className="btn btn-danger send-btn"
+            title="发送 Esc 中断当前输出"
+            disabled={!transportReady}
+            onClick={() => void stop()}
+          >
             停止
           </button>
         )}
-        <button type="button" className="btn btn-primary send-btn" disabled={!canSend || !state.deviceOnline} onClick={() => void send()}>
-          {waking ? "唤醒中…" : sleeping ? "唤醒并发送" : "发送"}
+        <button type="button" className="btn btn-primary send-btn" disabled={!canSend} onClick={() => void send()}>
+          {sending ? "发送中…" : waking ? "唤醒中…" : sleeping ? "唤醒并发送" : "发送"}
         </button>
       </div>
     </div>

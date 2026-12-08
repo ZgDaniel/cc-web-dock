@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -113,11 +113,15 @@ describe("profiles-store", () => {
     expect(cfg2.altScreenMode).toBe("default");
     expect(cfg2.customModelsConfig.customModels["carrox-main"].modelName).toBe("my-custom-gemini");
 
-    // 3. OAuth 默认模式也写出 altScreenMode: "default"
+    // 3. OAuth 默认模式仅写出纯净的 altScreenMode: "default"，绝不混入外部未知字段（如 security / modelProvider）
     const oauthRun = makeTmp("cd-agy-oauth-");
     const oauthSettingsPath = writeAgyDefaultSettings(oauthRun);
-    const oauthCfg = JSON.parse(readFileSync(oauthSettingsPath, "utf8"));
+    expect(oauthSettingsPath).toBe(join(oauthRun, "agy-settings.json"));
+    const oauthCfg = JSON.parse(readFileSync(oauthSettingsPath, "utf8")) as Record<string, unknown>;
     expect(oauthCfg).toEqual({ altScreenMode: "default" });
+    expect(Object.keys(oauthCfg)).toEqual(["altScreenMode"]);
+    expect("security" in oauthCfg).toBe(false);
+    expect("modelProvider" in oauthCfg).toBe(false);
 
     // 4. OAuth 模式大小写不敏感清理环境变量（兼容 Windows）
     const cleaned = stripAgyApiKeyEnv({
@@ -161,6 +165,24 @@ describe("profiles-store", () => {
       expect(loaded.profile.key).toBe("sk-case-secret-123456");
       expect(loaded.profile.engine).toBe("agy");
     }
+  });
+
+  test("writeAgyDefaultSettings always writes pure altScreenMode without security or modelProvider", () => {
+    const runDir = makeTmp("cd-agy-default-pure-");
+    const pollutedPath = join(runDir, "agy-settings.json");
+    writeFileSync(pollutedPath, JSON.stringify({
+      security: { auth: { selectedType: "oauth-personal" } },
+      modelProvider: "gemini",
+      altScreenMode: "alternate",
+    }), "utf8");
+
+    const outPath = writeAgyDefaultSettings(runDir);
+    expect(outPath).toBe(pollutedPath);
+    const parsed = JSON.parse(readFileSync(outPath, "utf8")) as Record<string, unknown>;
+    expect(parsed).toEqual({ altScreenMode: "default" });
+    expect(Object.keys(parsed)).toEqual(["altScreenMode"]);
+    expect(parsed.security).toBeUndefined();
+    expect(parsed.modelProvider).toBeUndefined();
   });
 
   test("writeClaudeProfileSettings writes isolated settings.json with subagent model", () => {

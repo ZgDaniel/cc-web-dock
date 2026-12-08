@@ -1,31 +1,49 @@
 import type { Block } from "@claudedock/shared";
-import { formatDuration } from "./format";
+import { formatDuration, isInternalUserMessage } from "./format";
+
+export { isInternalUserMessage };
+
+export type AssistantBlockData = Extract<Block, { kind: "assistant" }>;
+export type ToolBlockData = Extract<Block, { kind: "tool" }>;
+export type ThinkingBlockData = Extract<Block, { kind: "thinking" }>;
+export type SubagentBlockData = Extract<Block, { kind: "subagent" }>;
 
 export type SubagentStepEntry = {
   kind: "subagent-entry";
   id: string;
-  block: Extract<Block, { kind: "subagent" }>;
+  block: SubagentBlockData;
   children: Block[];
 };
 
 export type StepBlock = Extract<Block, { kind: "tool" | "thinking" }> | SubagentStepEntry;
 
+export type AssistantTurnSegment =
+  | { kind: "assistant"; block: AssistantBlockData }
+  | { kind: "tool"; block: ToolBlockData }
+  | { kind: "thinking"; block: ThinkingBlockData }
+  | { kind: "subagent-group"; id: string; block: SubagentBlockData; children: Block[] }
+  | { kind: "step-group"; id: string; blocks: StepBlock[] };
+
+export interface AssistantTurnItem {
+  type: "assistant-turn";
+  /** 稳定键：以本轮首个有效块 id 派生，确保增量流式更新不触发组件重建 */
+  id: string;
+  segments: AssistantTurnSegment[];
+  /** 该轮最后一块的时间戳 */
+  ts: number;
+  /** 该轮是否存在 status === "running" 的工具或子代理 */
+  hasRunning: boolean;
+  /** 本轮最后一个有效 segment 是否为 assistant 且 final === true */
+  lastAssistantFinal: boolean;
+  /** 该轮是否包含助手正文文本（用于区分「回复完成」与「执行完成」） */
+  hasAssistantText: boolean;
+  /** 该轮全部助手正文拼接的完整 Markdown（用于整轮一键复制与产物匹配） */
+  allAssistantMarkdown: string;
+}
+
 export type TimelineItem =
   | { type: "block"; block: Block }
-  | { type: "subagent-group"; block: Extract<Block, { kind: "subagent" }>; children: Block[] }
-  | { type: "step-group"; id: string; blocks: StepBlock[] };
-
-const INTERNAL_USER_PREFIXES = [
-  "<task-notification>",
-  "<teammate-message",
-  "<system-reminder>",
-];
-
-/** 识别 Claude Code 内部注入的后台任务回执/系统提醒，不作为用户输入气泡展示 */
-export function isInternalUserMessage(text: string): boolean {
-  const t = text.trimStart();
-  return INTERNAL_USER_PREFIXES.some((p) => t.startsWith(p));
-}
+  | AssistantTurnItem;
 
 /** 识别 Claude Code 内部活动摘要微代理（无 agentType 且无子工具调用），过滤掉避免刷屏 */
 export function isNoiseSubagent(block: Extract<Block, { kind: "subagent" }>, children: Block[]): boolean {
@@ -181,12 +199,14 @@ export function isSendFileTool(b: Block): boolean {
 }
 
 /**
- * 纯函数：时间线分组（统一对齐 agy 与 Claude Code 体验）。
+ * 纯函数：时间线单轮一体化聚合（统一对齐 agy 与 Claude Code 体验）。
  * - tasks 块不进列表（顶部固定区单独显示最新一块）；
  * - 过滤 Claude 内部注入的 <task-notification> 等非用户输入，以及无 agentType 且无子步骤的内部微代理噪声；
  * - 带 agentId 的 tool 块归入对应 subagent，不在顶层重复显示；
- * - 顶层相邻连续的 tool / thinking / subagent 自动收纳为 1 个 step-group，
- *   send_file 工具、阶段性 assistant 文本、最终回复与真实 user 消息均保留在顶层。
+ * - 同一助手回复轮次内相邻的 assistant / tool / thinking / subagent（含 send_file）
+ *   聚合成 1 个 `assistant-turn` 一体化卡片；由 user / command / compact / notice / decision 切分边界；
+ * - 轮次内部保留按时间顺序排列的 segments：相邻 >= 2 个非 send_file 的 tool / thinking / subagent
+ *   收纳为 `step-group`，单个步骤保留原段，`send_file` 保持独立文件卡片段不被折叠。
  */
 export function buildTimelineItems(blocks: Block[]): TimelineItem[] {
   const subIds = new Set<string>();
@@ -199,41 +219,141 @@ export function buildTimelineItems(blocks: Block[]): TimelineItem[] {
       childrenOf.set(b.agentId, list);
     }
   }
+
   const items: TimelineItem[] = [];
+  let turnFirstId: string | null = null;
+  let turnSegments: AssistantTurnSegment[] = [];
   let pendingSteps: StepBlock[] = [];
+  let turnLastTs = 0;
+  let turnHasRunning = false;
+  let turnLastAssistantFinal = false;
+  let turnAssistantTexts: string[] = [];
+
   const flushSteps = () => {
     if (pendingSteps.length >= 2) {
-      items.push({ type: "step-group", id: `sg-${pendingSteps[0]!.id}`, blocks: pendingSteps });
+      turnSegments.push({ kind: "step-group", id: `sg-${pendingSteps[0]!.id}`, blocks: pendingSteps });
     } else if (pendingSteps.length === 1) {
       const only = pendingSteps[0]!;
       if (only.kind === "subagent-entry") {
-        items.push({ type: "subagent-group", block: only.block, children: only.children });
+        turnSegments.push({ kind: "subagent-group", id: only.id, block: only.block, children: only.children });
+      } else if (only.kind === "tool") {
+        turnSegments.push({ kind: "tool", block: only });
       } else {
-        items.push({ type: "block", block: only });
+        turnSegments.push({ kind: "thinking", block: only });
       }
     }
     pendingSteps = [];
+  };
+
+  const flushTurn = () => {
+    flushSteps();
+    if (turnSegments.length > 0 && turnFirstId !== null) {
+      items.push({
+        type: "assistant-turn",
+        id: `turn-${turnFirstId}`,
+        segments: turnSegments,
+        ts: turnLastTs,
+        hasRunning: turnHasRunning,
+        lastAssistantFinal: turnLastAssistantFinal,
+        hasAssistantText: turnAssistantTexts.length > 0,
+        allAssistantMarkdown: turnAssistantTexts.join("\n\n"),
+      });
+    }
+    turnFirstId = null;
+    turnSegments = [];
+    turnLastTs = 0;
+    turnHasRunning = false;
+    turnLastAssistantFinal = false;
+    turnAssistantTexts = [];
+  };
+
+  const touchTurn = (id: string, ts: number) => {
+    if (turnFirstId === null) turnFirstId = id;
+    if (ts) turnLastTs = ts;
   };
 
   for (const b of blocks) {
     if (b.kind === "tasks") continue;
     if (b.kind === "user" && isInternalUserMessage(b.text)) continue;
     if (b.kind === "tool" && b.agentId && subIds.has(b.agentId)) continue;
-    if ((b.kind === "tool" || b.kind === "thinking") && !isSendFileTool(b)) {
+
+    if (b.kind === "assistant") {
+      touchTurn(b.id, b.ts);
+      flushSteps();
+      turnSegments.push({ kind: "assistant", block: b });
+      turnLastAssistantFinal = b.final;
+      if (b.markdown.trim().length > 0) turnAssistantTexts.push(b.markdown);
+      continue;
+    }
+
+    if (b.kind === "tool") {
+      touchTurn(b.id, b.ts);
+      turnLastAssistantFinal = false;
+      if (b.status === "running") turnHasRunning = true;
+      if (isSendFileTool(b)) {
+        flushSteps();
+        turnSegments.push({ kind: "tool", block: b });
+      } else {
+        pendingSteps.push(b);
+      }
+      continue;
+    }
+
+    if (b.kind === "thinking") {
+      touchTurn(b.id, b.ts);
+      turnLastAssistantFinal = false;
       pendingSteps.push(b);
       continue;
     }
+
     if (b.kind === "subagent") {
       const children = childrenOf.get(b.agentId) ?? [];
       if (isNoiseSubagent(b, children)) continue;
+      touchTurn(b.id, b.ts);
+      turnLastAssistantFinal = false;
+      if (b.status === "running" || children.some((c) => c.kind === "tool" && c.status === "running")) {
+        turnHasRunning = true;
+      }
       pendingSteps.push({ kind: "subagent-entry", id: b.id, block: b, children });
       continue;
     }
-    flushSteps();
+
+    // 轮次边界块：user / command / compact / notice / decision
+    flushTurn();
     items.push({ type: "block", block: b });
   }
-  flushSteps();
+  flushTurn();
   return items;
+}
+
+/** 计算最后一个且其后无新 user 块的 assistant-turn 下标（无则返回 -1） */
+export function activeAssistantTurnIndex(items: TimelineItem[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]!;
+    if (it.type === "block" && it.block.kind === "user") return -1;
+    if (it.type === "assistant-turn") return i;
+  }
+  return -1;
+}
+
+/** 纯函数：判定一体化助手轮次卡片底部的统一状态文案 */
+export function assistantTurnStatusLabel(
+  turn: Pick<AssistantTurnItem, "hasRunning" | "lastAssistantFinal" | "hasAssistantText">,
+  opts: { isLastTurn: boolean; sessionBusy: boolean; sessionPhaseKnown?: boolean },
+): { running: boolean; label: string } {
+  const doneLabel = turn.hasAssistantText ? "回复完成" : "执行完成";
+  if (!opts.isLastTurn) return { running: false, label: doneLabel };
+  if (opts.sessionPhaseKnown !== false && !opts.sessionBusy) {
+    return { running: false, label: doneLabel };
+  }
+  if (opts.sessionBusy) {
+    return !turn.lastAssistantFinal
+      ? { running: true, label: "生成中…" }
+      : { running: false, label: doneLabel };
+  }
+  return turn.hasRunning && !turn.lastAssistantFinal
+    ? { running: true, label: "生成中…" }
+    : { running: false, label: doneLabel };
 }
 
 /** 纯函数：最新 tasks 块（无则 null）。 */

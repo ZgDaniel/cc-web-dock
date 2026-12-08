@@ -54,8 +54,13 @@ export function parsePrefs(raw: string | null): Prefs {
   }
 }
 
-export function loadPrefs(storage: Pick<Storage, "getItem"> = localStorage): Prefs {
-  try { return parsePrefs(storage.getItem(PREFS_KEY)); } catch { return { ...DEFAULT_PREFS }; }
+export function loadPrefs(storage?: Pick<Storage, "getItem">): Prefs {
+  try {
+    const s = storage ?? (typeof localStorage !== "undefined" ? localStorage : undefined);
+    return s ? parsePrefs(s.getItem(PREFS_KEY)) : { ...DEFAULT_PREFS };
+  } catch {
+    return { ...DEFAULT_PREFS };
+  }
 }
 
 const listeners = new Set<() => void>();
@@ -83,6 +88,7 @@ export function updatePrefs(patch: Partial<Prefs>): Prefs {
 export function usePrefs(): Prefs {
   return useSyncExternalStore(
     (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    () => cachedPrefs,
     () => cachedPrefs,
   );
 }

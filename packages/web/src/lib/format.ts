@@ -1,5 +1,6 @@
 import type { Block, Phase, SessionState, SessionSummary } from "@claudedock/shared";
 import { shortDirLabel } from "./path-utils";
+import { stripPastedContentTags } from "./slash-macros";
 
 export const PHASE_LABEL: Record<Phase, string> = {
   starting: "启动中", idle: "空闲", thinking: "思考中", tool: "执行工具",
@@ -127,21 +128,30 @@ export function compactInput(preview: string): string | null {
   return entries.map(([k, x]) => `${k}: ${String(x)}`).join("\n");
 }
 
-/** 清理会话主题文本：剥离手机上传文件头与快捷指令外壳、压缩空白并截断 */
+const INTERNAL_USER_PREFIXES = [
+  "<task-notification>",
+  "<teammate-message",
+  "<system-reminder>",
+];
+
+/** 识别 Claude Code 内部注入的后台任务回执/系统提醒，不作为用户输入气泡或会话标题展示 */
+export function isInternalUserMessage(text: string): boolean {
+  const t = text.trimStart();
+  return INTERNAL_USER_PREFIXES.some((p) => t.startsWith(p));
+}
+
+/** 清理会话主题文本：剥离 `<pasted_content>`、手机上传文件头与快捷指令外壳、压缩空白并截断 */
 export function cleanTopic(raw: string | undefined): string | null {
   if (!raw) return null;
-  let s = raw.trim();
-  if (!s) return null;
-  if (s.startsWith("<task-notification>") || s.startsWith("<teammate-message") || s.startsWith("<system-reminder>")) {
-    return null;
-  }
+  let s = stripPastedContentTags(raw).trim();
+  if (!s || isInternalUserMessage(s)) return null;
   if (s.startsWith("[已上传文件")) {
-    const idx = s.indexOf("\n\n");
-    if (idx >= 0) s = s.slice(idx + 2).trim();
+    const sep = s.match(/\r?\n[ \t]*\r?\n/);
+    if (sep && sep.index !== undefined) s = s.slice(sep.index + sep[0].length).trim();
   }
-  const macroMatch = s.match(/^\[快捷指令\s+(\/[a-zA-Z0-9_-]+)\]\s*/);
+  const macroMatch = s.match(/^\[快捷指令\s+(\/[a-zA-Z0-9_-]+)\][ \t]*/);
   if (macroMatch) {
-    const rest = s.slice(macroMatch[0].length).split("\n\n")[0]?.trim() ?? "";
+    const rest = s.slice(macroMatch[0].length).split(/\r?\n[ \t]*\r?\n/)[0]?.trim() ?? "";
     s = rest ? `${macroMatch[1]} ${rest}` : macroMatch[1]!;
   }
   s = s.replace(/\s+/g, " ").trim();

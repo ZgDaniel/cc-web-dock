@@ -8,20 +8,38 @@ import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
 import { CATEGORY_ICON, decisionRecordLabel, dirShortName, formatClock, formatDuration } from "../../lib/format";
 import { formatFileSize } from "../../lib/file-transfer";
-import { parseMacroDisplay } from "../../lib/slash-macros";
-import { isSendFileTool, summarizeStepGroup, type StepBlock } from "../../lib/timeline";
+import { parseMacroDisplay, stripPastedContentTags } from "../../lib/slash-macros";
+import { assistantTurnStatusLabel, isSendFileTool, summarizeStepGroup, type AssistantTurnItem, type StepBlock } from "../../lib/timeline";
 import { useSessionArtifacts, useStore } from "../../state/store";
+
+function formatAttachmentChipLabel(entry: string): string {
+  const parenIdx = entry.indexOf(" (");
+  const rawPath = (parenIdx >= 0 ? entry.slice(0, parenIdx) : entry).trim();
+  const meta = parenIdx >= 0 ? entry.slice(parenIdx) : "";
+  const name = dirShortName(rawPath) || rawPath;
+  return `${name}${meta}`;
+}
 
 export function UserBlock({ block }: { block: Extract<Block, { kind: "user" }> }) {
   const [expanded, setExpanded] = useState(false);
   const from = block.origin === "phone" ? "网页" : block.origin === "pc" ? "终端" : "";
-  const macro = useMemo(() => parseMacroDisplay(block.text), [block.text]);
+  const cleanedText = useMemo(() => stripPastedContentTags(block.text), [block.text]);
+  const macro = useMemo(() => parseMacroDisplay(cleanedText), [cleanedText]);
 
   return (
     <div className="blk blk-user">
       <div className="bubble">
         {macro ? (
           <div className="macro-bubble">
+            {macro.attachments && macro.attachments.length > 0 && (
+              <div className="macro-attachments">
+                {macro.attachments.map((att, idx) => (
+                  <span key={`${att}-${idx}`} className="macro-attach-chip" title={att}>
+                    📎 {formatAttachmentChipLabel(att)}
+                  </span>
+                ))}
+              </div>
+            )}
             <div className="macro-bubble-head">
               <span className="macro-pill">{macro.cmd}</span>
               {macro.summary && <span className="macro-summary">{macro.summary}</span>}
@@ -37,7 +55,7 @@ export function UserBlock({ block }: { block: Extract<Block, { kind: "user" }> }
             {expanded && <div className="macro-expanded-body">{macro.body}</div>}
           </div>
         ) : (
-          block.text
+          cleanedText
         )}
       </div>
       <div className="blk-meta">{from && <span>{from} · </span>}{formatClock(block.ts)}</div>
@@ -193,11 +211,154 @@ export const AssistantBlock = memo(function AssistantBlock({
   );
 });
 
-function ThinkingBlock({ block }: { block: Extract<Block, { kind: "thinking" }> }) {
+const MarkdownSegment = memo(function MarkdownSegment({ markdown }: { markdown: string }) {
+  return (
+    <div className="turn-text-seg md">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+        {markdown}
+      </ReactMarkdown>
+    </div>
+  );
+});
+
+export const AssistantTurnBlock = memo(function AssistantTurnBlock({
+  item,
+  sessionId,
+  client,
+  engine,
+  isLastTurn,
+  sessionBusy,
+  sessionPhaseKnown = true,
+  onOpenFile,
+}: {
+  item: AssistantTurnItem;
+  sessionId: string;
+  client: HubClient;
+  engine?: AgentEngine;
+  isLastTurn: boolean;
+  sessionBusy: boolean;
+  sessionPhaseKnown?: boolean;
+  onOpenFile?: (path: string, name?: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+
+  const artifacts = useSessionArtifacts(sessionId);
+  const statusInfo = assistantTurnStatusLabel(item, { isLastTurn, sessionBusy, sessionPhaseKnown });
+  const mentioned = !statusInfo.running && onOpenFile && artifacts.length > 0 && item.allAssistantMarkdown
+    ? artifacts
+      .filter((a) => a.exists && (item.allAssistantMarkdown.includes(a.path) || item.allAssistantMarkdown.includes(a.name)))
+      .slice(0, 6)
+    : [];
+  const isAgy = engine === "agy";
+
+  function copyTurnMarkdown() {
+    if (!item.allAssistantMarkdown) return;
+    void navigator.clipboard?.writeText(item.allAssistantMarkdown).then(() => {
+      setCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
+    }).catch(() => undefined);
+  }
+
+  return (
+    <div className="blk blk-assistant-row blk-assistant-turn-row">
+      <div className="msg-avatar-wrap" aria-hidden="true">
+        <img src={isAgy ? "/gemini.svg" : "/claude.png"} alt="" className="msg-avatar" />
+      </div>
+      <div className="blk-assistant blk-assistant-turn">
+        {item.segments.map((seg) => {
+          if (seg.kind === "assistant") {
+            return <MarkdownSegment key={seg.block.id} markdown={seg.block.markdown} />;
+          }
+          if (seg.kind === "step-group") {
+            return (
+              <div key={seg.id} className="turn-step-seg">
+                <StepGroupBlock
+                  blocks={seg.blocks}
+                  sessionId={sessionId}
+                  client={client}
+                  engine={engine}
+                  onOpenFile={onOpenFile}
+                  inline
+                />
+              </div>
+            );
+          }
+          if (seg.kind === "tool") {
+            return (
+              <div key={seg.block.id} className="turn-step-seg">
+                <ToolBlock
+                  block={seg.block}
+                  sessionId={sessionId}
+                  client={client}
+                  onOpenFile={onOpenFile}
+                  inline
+                />
+              </div>
+            );
+          }
+          if (seg.kind === "thinking") {
+            return (
+              <div key={seg.block.id} className="turn-step-seg">
+                <ThinkingBlock block={seg.block} inline />
+              </div>
+            );
+          }
+          return (
+            <div key={seg.id} className="turn-step-seg">
+              <SubagentBlock
+                block={seg.block}
+                children={seg.children}
+                sessionId={sessionId}
+                client={client}
+                engine={engine}
+                onOpenFile={onOpenFile}
+                inline
+              />
+            </div>
+          );
+        })}
+
+        {mentioned.length > 0 && (
+          <div className="file-chips">
+            {mentioned.map((a) => (
+              <button key={a.path} type="button" className="btn file-chip" onClick={() => onOpenFile?.(a.path, a.name)}>
+                📄 {a.name}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="blk-meta turn-meta">
+          <span className={statusInfo.running ? "turn-status running" : "turn-status"}>
+            {statusInfo.label} · {formatClock(item.ts)}
+          </span>
+          {item.allAssistantMarkdown && (
+            <button
+              type="button"
+              className="turn-copy-btn"
+              onClick={copyTurnMarkdown}
+              title="复制本轮全部助手回复"
+            >
+              {copied ? "已复制 ✓" : "复制"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export function ThinkingBlock({ block, inline }: { block: Extract<Block, { kind: "thinking" }>; inline?: boolean }) {
   const [open, setOpen] = useState(false);
   const firstLine = block.text.trim().split(/\r?\n/)[0]?.slice(0, 72) ?? "";
   return (
-    <div className="blk blk-thinking-card">
+    <div className={`blk blk-thinking-card${inline ? " blk-inline" : ""}`}>
       <button type="button" className="thinking-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         <span className="thinking-icon">💭</span>
         <span className="thinking-title">
@@ -242,11 +403,13 @@ export function ToolBlock({
   sessionId,
   client,
   onOpenFile,
+  inline,
 }: {
   block: Extract<Block, { kind: "tool" }>;
   sessionId: string;
   client: HubClient;
   onOpenFile?: (path: string, name?: string) => void;
+  inline?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [, tick] = useState(0);
@@ -271,7 +434,7 @@ export function ToolBlock({
   const filePath = !isSendFile && block.category === "file" ? extractToolFilePath(block.inputPreview) : null;
 
   return (
-    <div className={`blk blk-tool st-${block.status}${isSendFile ? " blk-send-file" : ""}`}>
+    <div className={`blk blk-tool st-${block.status}${isSendFile ? " blk-send-file" : ""}${inline ? " blk-inline" : ""}`}>
       <button type="button" className="tool-head" onClick={() => setOpen((o) => !o)} aria-expanded={open} title={block.title}>
         <span className="tool-icon">{icon}</span>
         <span className="tool-title">{block.title}</span>
@@ -342,6 +505,7 @@ export function SubagentBlock({
   client,
   engine,
   onOpenFile,
+  inline,
 }: {
   block: Extract<Block, { kind: "subagent" }>;
   children: Block[];
@@ -349,6 +513,7 @@ export function SubagentBlock({
   client: HubClient;
   engine?: AgentEngine;
   onOpenFile?: (path: string, name?: string) => void;
+  inline?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const tools = children.filter((c): c is Extract<Block, { kind: "tool" }> => c.kind === "tool");
@@ -356,7 +521,7 @@ export function SubagentBlock({
   const summary = [block.agentType, tools.length ? `${tools.length} 步` : "", current ? `正在：${current.title}` : ""].filter(Boolean).join(" · ");
 
   return (
-    <div className="blk blk-subagent">
+    <div className={`blk blk-subagent${inline ? " blk-inline" : ""}`}>
       <button type="button" className="tool-head" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={`子任务${summary ? ` · ${summary}` : ""}`}>
         <span className="tool-icon">🤖</span>
         <span className="tool-title">子任务{summary ? ` · ${summary}` : ""}</span>
@@ -397,12 +562,14 @@ export function StepGroupBlock({
   client,
   engine,
   onOpenFile,
+  inline,
 }: {
   blocks: StepBlock[];
   sessionId: string;
   client: HubClient;
   engine?: AgentEngine;
   onOpenFile?: (path: string, name?: string) => void;
+  inline?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [, tick] = useState(0);
@@ -421,7 +588,7 @@ export function StepGroupBlock({
   const icon = summary.status === "running" ? "◌" : summary.status === "error" ? "⚠" : "⚙";
 
   return (
-    <div className={`blk blk-step-group st-${summary.status}`}>
+    <div className={`blk blk-step-group st-${summary.status}${inline ? " blk-inline" : ""}`}>
       <button type="button" className="tool-head step-head" onClick={() => setOpen((o) => !o)} aria-expanded={open} title={summary.title}>
         <span className="tool-icon">{icon}</span>
         <span className="tool-title">{summary.title}</span>

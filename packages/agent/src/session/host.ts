@@ -1,5 +1,4 @@
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import type { AgentEngine, BrowserMsg, SessionState, SessionSummary } from "@claudedock/shared";
 import { resolveAgy } from "../agy-path";
 import { resolveClaude } from "../claude-path";
@@ -553,7 +552,7 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       // 并通过隔离 settings 注入 altScreenMode: "default" 防止 Windows ConPTY 备用屏幕错乱
       env = stripAgyApiKeyEnv(env);
       if (!cfg.agyArgs.some((a) => a === "--settings" || a.startsWith("--settings="))) {
-        const defaultSettingsPath = writeAgyDefaultSettings(runDir(args.hostId, home), join(homedir(), ".gemini", "settings.json"));
+        const defaultSettingsPath = writeAgyDefaultSettings(runDir(args.hostId, home));
         agyArgs = [...cfg.agyArgs, "--settings", defaultSettingsPath];
       }
     }

@@ -6,10 +6,11 @@ import { newReqId } from "../lib/hub-client";
 import { dirShortName, formatTokensCompact, sessionDisplayTopic, stateLine } from "../lib/format";
 import { confirmDialog, promptDialog } from "../lib/dialog";
 import { markSessionSeen, setSessionAlias, useSessionMeta } from "../lib/session-meta";
-import { buildTimelineItems, latestTasks, roundTarget, userItemIndices, type TimelineItem } from "../lib/timeline";
+import { activeAssistantTurnIndex, buildTimelineItems, latestTasks, roundTarget, userItemIndices } from "../lib/timeline";
+import { resolveTransportBanner } from "../lib/input-state";
 import { wakeSleepingSession } from "../lib/wake";
-import { useStore } from "../state/store";
-import { BlockView, StepGroupBlock, SubagentBlock } from "./chat/blocks";
+import { isTransportReady, useStore } from "../state/store";
+import { AssistantTurnBlock, BlockView } from "./chat/blocks";
 import DecisionDock from "./chat/DecisionDock";
 import FileDrawer from "./files/FileDrawer";
 import FilePreviewModal, { type PreviewTarget } from "./files/FilePreviewModal";
@@ -17,22 +18,6 @@ import InputBar from "./chat/InputBar";
 import KeyboardPanel from "./chat/KeyboardPanel";
 import SwitchProfileModal from "./session/SwitchProfileModal";
 import TerminalPane from "./chat/TerminalPane";
-
-function SubGroup({
-  item,
-  sessionId,
-  client,
-  engine,
-  onOpenFile,
-}: {
-  item: Extract<TimelineItem, { type: "subagent-group" }>;
-  sessionId: string;
-  client: HubClient;
-  engine?: "claude" | "agy";
-  onOpenFile?: (p: string, name?: string) => void;
-}) {
-  return <SubagentBlock block={item.block} children={item.children} sessionId={sessionId} client={client} engine={engine} onOpenFile={onOpenFile} />;
-}
 
 function TimelineFooter() { return <div style={{ height: 18 }} />; }
 const VIRTUOSO_COMPONENTS = { Footer: TimelineFooter };
@@ -194,6 +179,7 @@ export default function SessionView({
 
   const newCount = Math.max(0, items.length - seenCount);
   const userIdx = useMemo(() => userItemIndices(items), [items]);
+  const activeTurnIdx = useMemo(() => activeAssistantTurnIndex(items), [items]);
 
   function jumpRound(dir: 1 | -1) {
     bottomLoopRef.current++;
@@ -275,6 +261,9 @@ export default function SessionView({
   const shortId = sessionId.slice(0, 6);
   const isAgy = engine === "agy";
   const activeProfile = summary?.profile ?? wsRec?.profile;
+  const transportReady = isTransportReady(state);
+  const transportBanner = resolveTransportBanner(state);
+  const sessionPhaseKnown = isSleeping || sessState !== undefined;
   const isBusyPhase = !isSleeping && (sessState?.phase === "thinking" || sessState?.phase === "tool" || sessState?.phase === "compacting");
   const ctxUsage = summary?.contextUsage;
   const ctxPct = ctxUsage && ctxUsage.limit > 0 ? Math.min(100, Math.floor((ctxUsage.used / ctxUsage.limit) * 100)) : null;
@@ -337,14 +326,14 @@ export default function SessionView({
               <button
                 type="button"
                 className="btn btn-primary head-btn"
-                disabled={!state.deviceOnline || waking}
+                disabled={!transportReady || waking}
                 onClick={() => void handleWake(false)}
               >
                 {waking ? "唤醒中…" : "唤醒"}
               </button>
             ) : (
               <>
-                <button type="button" className="btn head-btn" disabled={!state.deviceOnline} onClick={() => setFilesOpen(true)}>
+                <button type="button" className="btn head-btn" disabled={!transportReady} onClick={() => setFilesOpen(true)}>
                   文件{artifacts.length > 0 ? ` (${artifacts.length})` : ""}
                 </button>
                 <button
@@ -366,7 +355,7 @@ export default function SessionView({
               <button
                 type="button"
                 className="btn btn-primary head-btn"
-                disabled={!state.deviceOnline || waking}
+                disabled={!transportReady || waking}
                 onClick={() => void handleWake(false)}
               >
                 {waking ? "唤醒中…" : "唤醒"}
@@ -395,7 +384,7 @@ export default function SessionView({
                   {!isSleeping && (
                     <button
                       type="button"
-                      disabled={!state.deviceOnline}
+                      disabled={!transportReady}
                       onClick={() => { setMoreMenuOpen(false); setFilesOpen(true); }}
                     >
                       📁 文件与产物{artifacts.length > 0 ? ` (${artifacts.length})` : ""}
@@ -404,7 +393,7 @@ export default function SessionView({
                   {cwd && engine && (
                     <button
                       type="button"
-                      disabled={!state.deviceOnline}
+                      disabled={!transportReady}
                       onClick={() => { setMoreMenuOpen(false); setSwitchProfOpen(true); }}
                     >
                       ⚡ 切换 API 渠道
@@ -451,7 +440,7 @@ export default function SessionView({
               type="button"
               className={activeProfile ? "head-profile-pill active-prof" : "head-profile-pill default-prof"}
               title={activeProfile ? `当前 API 渠道：${activeProfile}（点击切换）` : "点击切换 API 渠道"}
-              disabled={!state.deviceOnline}
+              disabled={!transportReady}
               onClick={() => setSwitchProfOpen(true)}
             >
               {activeProfile && <span className="head-profile-bolt" aria-hidden="true">⚡</span>}
@@ -466,9 +455,9 @@ export default function SessionView({
         </div>
       </header>
 
-      {!state.deviceOnline && (
+      {transportBanner && (
         <div className="conn-banner" role="status">
-          主机当前离线，正在显示本地离线缓存（恢复连接后将自动同步）
+          {transportBanner}
         </div>
       )}
 
@@ -523,19 +512,29 @@ export default function SessionView({
                   ref={virtuosoRef}
                   className="timeline"
                   data={items}
+                  computeItemKey={(_, item) => (item.type === "assistant-turn" ? item.id : item.block.id)}
                   followOutput={() => (stickRef.current ? "auto" : false)}
                   totalListHeightChanged={() => { if (stickRef.current) requestAnimationFrame(pinBottom); }}
                   components={VIRTUOSO_COMPONENTS}
                   rangeChanged={(r) => { visibleStartRef.current = r.startIndex; }}
                   scrollerRef={(el) => { const h = el instanceof HTMLElement ? el : null; scrollerRef.current = h; setScrollerEl(h); }}
-                  itemContent={(_, item) => (
+                  itemContent={(idx, item) => (
                     <div className="timeline-item">
                       <div className="timeline-inner">
-                        {item.type === "subagent-group"
-                          ? <SubGroup item={item} sessionId={sessionId} client={client} engine={engine} onOpenFile={handleOpenFile} />
-                          : item.type === "step-group"
-                            ? <StepGroupBlock key={item.id} blocks={item.blocks} sessionId={sessionId} client={client} engine={engine} onOpenFile={handleOpenFile} />
-                            : <BlockView block={item.block} sessionId={sessionId} client={client} engine={engine} onOpenFile={handleOpenFile} />}
+                        {item.type === "assistant-turn"
+                          ? (
+                            <AssistantTurnBlock
+                              item={item}
+                              sessionId={sessionId}
+                              client={client}
+                              engine={engine}
+                              isLastTurn={idx === activeTurnIdx}
+                              sessionBusy={isBusyPhase}
+                              sessionPhaseKnown={sessionPhaseKnown}
+                              onOpenFile={handleOpenFile}
+                            />
+                          )
+                          : <BlockView block={item.block} sessionId={sessionId} client={client} engine={engine} onOpenFile={handleOpenFile} />}
                       </div>
                     </div>
                   )}
@@ -573,7 +572,7 @@ export default function SessionView({
           )}
           {termOpen && !isSleeping ? (
             termKbOpen ? (
-              <KeyboardPanel key="kb-terminal" sessionId={sessionId} client={client} onClose={() => setTermKbOpen(false)} />
+              <KeyboardPanel key={`kb-terminal-${sessionId}`} sessionId={sessionId} client={client} onClose={() => setTermKbOpen(false)} />
             ) : (
               <div className="kb-collapsed">
                 <button type="button" className="btn" onClick={() => setTermKbOpen(true)}>⌨ 展开键盘</button>
@@ -584,10 +583,11 @@ export default function SessionView({
             <>
               {chatKbOpen && !isSleeping && (
                 <div className="chat-kb-drawer">
-                  <KeyboardPanel key="kb-chat-drawer" sessionId={sessionId} client={client} onClose={() => setChatKbOpen(false)} />
+                  <KeyboardPanel key={`kb-chat-drawer-${sessionId}`} sessionId={sessionId} client={client} onClose={() => setChatKbOpen(false)} />
                 </div>
               )}
               <InputBar
+                key={sessionId}
                 sessionId={sessionId}
                 client={client}
                 engine={engine}

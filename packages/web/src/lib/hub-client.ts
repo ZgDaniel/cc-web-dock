@@ -6,7 +6,14 @@ import {
   fetchHubVersion,
   getDefaultUpdateRepo,
 } from "./updater";
-import { knownFromBlocks, store } from "../state/store";
+import { isTransportReady, knownFromBlocks, store, type ConnStatus } from "../state/store";
+
+/** 心跳保活周期（对齐 Hub 60s 空闲超时，每 25s 主动发 ping 保活） */
+export const HEARTBEAT_INTERVAL_MS = 25_000;
+/** 心跳 pong 看门狗超时：发出 ping 后 5s 内未收到 pong 即判定假死并重连 */
+export const HEARTBEAT_TIMEOUT_MS = 5_000;
+/** 常规请求默认等待确认超时 */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
 
 /** 纯函数：重连退避 1s 起、翻倍、封顶 15s（无抖动，便于测试）。 */
 export function backoffDelay(attempt: number, base = 1000, max = 15000): number {
@@ -45,6 +52,12 @@ export interface HubClientOptions {
   getAuth: () => AuthInfo | null;
   wsUrl?: string;
   wsFactory?: (url: string) => WebSocket;
+  /** 可选覆盖心跳周期（默认 25s；单测可注入毫秒级） */
+  heartbeatIntervalMs?: number;
+  /** 可选覆盖 pong 看门狗超时（默认 5s；单测可注入毫秒级） */
+  heartbeatTimeoutMs?: number;
+  /** 可选覆盖默认 request 超时（默认 20s） */
+  requestTimeoutMs?: number;
 }
 
 /** Hub 以 1008 关闭时，只有这些原因表示凭据真的失效（需要重新配对） */
@@ -52,17 +65,32 @@ export function isCredentialReason(reason: string | undefined): boolean {
   return /bad access token|token_rotated|token_invalid/i.test(reason ?? "");
 }
 
+interface TeardownOptions {
+  reconnect: "none" | "schedule" | "immediate";
+  targetWs?: WebSocket | null;
+  conn?: ConnStatus;
+  code?: string;
+  authError?: string | null;
+  closeCode?: number;
+  closeReason?: string;
+  stop?: boolean;
+}
+
 export class HubClient {
   private ws: WebSocket | null = null;
   private attempt = 0;
   private stopped = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private waiters = new Map<string, AckWaiter>();
   private msgListeners = new Set<(msg: AgentMsg) => void>();
   private deviceId: string | null = null;
   private sawOfflineDuringApply = false;
   private swReloadDetected = false;
   private updateCheckInflight: Promise<void> | null = null;
+  private sendQueue: Promise<unknown> = Promise.resolve();
+  private rxQueue: Promise<unknown> = Promise.resolve();
   private opts: HubClientOptions;
 
   constructor(opts: HubClientOptions) { this.opts = opts; }
@@ -87,6 +115,99 @@ export class HubClient {
     return `${proto}//${window.location.host}/ws`;
   }
 
+  private clearPongWatchdog(): void {
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
+  private clearHeartbeatTimers(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.clearPongWatchdog();
+  }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeatTimers();
+    const intervalMs = this.opts.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
+    if (intervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      this.sendPingWithWatchdog("心跳超时，正在重连");
+    }, intervalMs);
+  }
+
+  /** 发送一次 ping 并挂载统一 pong 超时看门狗（周期保活与 resumeCheck 复用） */
+  private sendPingWithWatchdog(timeoutReason = "心跳超时，正在重连"): void {
+    const ws = this.ws;
+    if (this.stopped || !ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ t: "ping" }));
+    } catch {
+      this.teardownSocket("连接发送失败，正在重连", { reconnect: "immediate", targetWs: ws });
+      return;
+    }
+    if (this.pongTimer) return;
+    const timeoutMs = this.opts.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+    this.pongTimer = setTimeout(() => {
+      this.pongTimer = null;
+      if (this.stopped || this.ws !== ws) return;
+      this.teardownSocket(timeoutReason, { reconnect: "immediate", targetWs: ws });
+    }, timeoutMs);
+  }
+
+  /**
+   * 统一断线收口通道：所有断线/报错/心跳超时/探活超时/强制重连/手动断开均经过此处：
+   * 1. 清除心跳与 pong 看门狗；
+   * 2. 摘除旧 socket 事件并安全关闭；
+   * 3. 立即拒绝全部未决 request()，彻底消除僵尸挂起；
+   * 4. 更新连接态并按策略触发重连。
+   */
+  private teardownSocket(reason: string, opts: TeardownOptions): void {
+    if (opts.targetWs !== undefined && this.ws !== null && this.ws !== opts.targetWs) {
+      return;
+    }
+    if (opts.stop) {
+      this.stopped = true;
+    }
+    if (opts.stop || opts.reconnect !== "schedule") {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    }
+    this.clearHeartbeatTimers();
+
+    const cur = this.ws;
+    this.ws = null;
+    if (cur) {
+      cur.onopen = null;
+      cur.onmessage = null;
+      cur.onclose = null;
+      cur.onerror = null;
+      try {
+        if (opts.closeCode !== undefined) cur.close(opts.closeCode, opts.closeReason);
+        else cur.close();
+      } catch { /* ignore */ }
+    }
+
+    this.failWaiters(opts.code ?? "disconnected", reason);
+    store.set({
+      conn: opts.conn ?? "closed",
+      deviceOnline: false,
+      ...(opts.authError !== undefined ? { authError: opts.authError } : {}),
+    });
+
+    if (this.stopped) return;
+    if (opts.reconnect === "immediate") {
+      this.open();
+    } else if (opts.reconnect === "schedule") {
+      this.schedule();
+    }
+  }
+
   connect(): void {
     this.stopped = false;
     if (this.ws) return;
@@ -94,31 +215,27 @@ export class HubClient {
   }
 
   disconnect(): void {
-    this.stopped = true;
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-    if (this.ws) { try { this.ws.close(1000, "stop"); } catch { /* ignore */ } this.ws = null; }
-    for (const w of this.waiters.values()) { clearTimeout(w.timer); w.resolve({ ok: false, code: "invalid", message: "连接已断开" }); }
-    this.waiters.clear();
-    store.set({ conn: "closed" });
+    this.teardownSocket("连接已断开", {
+      reconnect: "none",
+      stop: true,
+      conn: "closed",
+      closeCode: 1000,
+      closeReason: "stop",
+    });
   }
 
   /** 当前连接是否已就绪（WebSocket 打开 + 已拿到 deviceId + 电脑在线） */
   isReady(): boolean {
-    return !!this.ws && this.ws.readyState === WebSocket.OPEN && !!this.deviceId && store.getSnapshot().deviceOnline;
+    return !!this.ws
+      && this.ws.readyState === WebSocket.OPEN
+      && !!this.deviceId
+      && isTransportReady(store.getSnapshot());
   }
 
   /** 强制丢弃当前可能假死的 WebSocket 并立即重连（手机切相册返回后兜底） */
   forceReconnect(): void {
     if (this.stopped) return;
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-    if (this.ws) {
-      const old = this.ws;
-      this.ws = null;
-      old.onclose = null; old.onmessage = null; old.onerror = null;
-      try { old.close(); } catch { /* ignore */ }
-    }
-    store.set({ conn: "closed", deviceOnline: false });
-    this.open();
+    this.teardownSocket("连接正在重建", { reconnect: "immediate", conn: "closed" });
   }
 
   /**
@@ -156,12 +273,10 @@ export class HubClient {
   }
 
   /**
-   * 页面从后台回到前台（P18-S6）：手机浏览器在后台会暂停甚至悄悄断开 WebSocket，期间的消息会丢。
-   * 回到前台时立刻重新 hello 同步；若 4 秒内收不到任何回应（连接已失效），关闭并重连。
+   * 页面回到前台或请求超时后的探活检查：复用统一 ping + pong 看门狗机制。
+   * 若底层 socket 未处于 OPEN 则立即取消退避并重连；否则发送 ping（并在主机在线时同步 hello），
+   * 超时未收 pong 即走 teardownSocket 立即重建连接。
    */
-  private lastRx = 0;
-  private sendQueue: Promise<unknown> = Promise.resolve();
-  private rxQueue: Promise<unknown> = Promise.resolve();
   resumeCheck(): void {
     if (this.stopped) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -169,56 +284,62 @@ export class HubClient {
       if (!this.ws || this.ws.readyState !== WebSocket.CONNECTING) this.open();
       return;
     }
-    const sentAt = Date.now();
-    try { this.ws.send(JSON.stringify({ t: "ping" })); } catch { /* ignore */ }
-    if (store.getSnapshot().deviceOnline) void this.sendHello();
-    const probed = this.ws;
-    setTimeout(() => {
-      // 4 秒内没有任何回应：连接已失效（关闭握手可能迟迟不回调），直接丢弃旧连接并重连
-      if (this.stopped || this.ws !== probed || this.lastRx >= sentAt) return;
-      probed.onclose = null; probed.onmessage = null; probed.onerror = null;
-      try { probed.close(); } catch { /* ignore */ }
-      this.ws = null;
-      store.set({ conn: "closed", deviceOnline: false });
-      if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-      this.open();
-    }, 4000);
+    this.sendPingWithWatchdog("连接探活超时，正在重连");
+    if (isTransportReady(store.getSnapshot())) void this.sendHello();
   }
 
   private open(): void {
     const auth = this.opts.getAuth();
-    if (!auth) { store.set({ conn: "error", authError: "未配对" }); return; }
-    store.set({ conn: "connecting" });
+    if (!auth) { store.set({ conn: "error", deviceOnline: false, authError: "未配对" }); return; }
+    store.set({ conn: "connecting", deviceOnline: false });
     let ws: WebSocket;
     try { ws = (this.opts.wsFactory ?? ((u: string) => new WebSocket(u)))(this.url()); }
     catch { this.schedule(); return; }
     this.ws = ws;
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       store.set({ conn: "open" });
       try { ws.send(JSON.stringify({ t: "auth", accessToken: auth.t })); } catch { /* ignore */ }
     };
     ws.onmessage = (ev) => {
       const raw = typeof ev.data === "string" ? ev.data : "";
-      this.rxQueue = this.rxQueue.then(() => this.onMessage(raw)).catch(() => undefined);
+      this.rxQueue = this.rxQueue.then(() => {
+        if (this.ws !== ws) return;
+        return this.onMessage(raw);
+      }).catch(() => undefined);
     };
     ws.onclose = (ev?: { code?: number; reason?: string }) => {
-      if (this.ws === ws) this.ws = null;
-      if (this.stopped) return;
+      if (this.ws !== ws) return;
+      if (this.stopped) {
+        this.teardownSocket("连接已断开", { reconnect: "none", targetWs: ws });
+        return;
+      }
       if (store.getSnapshot().update.applyingAgent) {
         this.sawOfflineDuringApply = true;
       }
       if (ev?.code === 1008 && isCredentialReason(ev.reason)) {
         // Hub 以 1008 关闭且原因是凭据无效/已轮换：重连也无济于事，提示重新配对
         // （P18-S10：其他 1008 原因，以及旧版 Hub 的 "auth timeout"，都按普通断线处理并重连）
-        this.stopped = true;
-        this.failWaiters("auth_failed", "配对信息失效");
-        store.set({ conn: "error", deviceOnline: false, authError: ev.reason || "token_invalid" });
+        this.teardownSocket("配对信息失效", {
+          reconnect: "none",
+          targetWs: ws,
+          stop: true,
+          conn: "error",
+          code: "auth_failed",
+          authError: ev.reason || "token_invalid",
+        });
         return;
       }
-      store.set({ conn: "closed", deviceOnline: false });
-      this.schedule();
+      this.teardownSocket("网络连接已断开", { reconnect: "schedule", targetWs: ws, conn: "closed" });
     };
-    ws.onerror = () => { try { ws.close(); } catch { /* ignore */ } };
+    ws.onerror = () => {
+      if (this.ws !== ws) return;
+      if (this.stopped) {
+        this.teardownSocket("连接已断开", { reconnect: "none", targetWs: ws });
+        return;
+      }
+      this.teardownSocket("网络连接异常", { reconnect: "schedule", targetWs: ws, conn: "closed" });
+    };
   }
 
   private schedule(): void {
@@ -232,7 +353,6 @@ export class HubClient {
 
   private async onMessage(text: string): Promise<void> {
     if (!text) return;
-    this.lastRx = Date.now();
     let m: Record<string, unknown>;
     try { m = JSON.parse(text) as Record<string, unknown>; } catch { return; }
     try {
@@ -252,6 +372,7 @@ export class HubClient {
           conn: "open",
           ...(hubVersion ? { hubVersion } : {}),
         });
+        this.startHeartbeat();
         // 电脑离线时不发 hello（Hub 会回 device_offline）；电脑上线时由 device{online:true} 触发
         if (online) await this.sendHello();
         return;
@@ -262,7 +383,11 @@ export class HubClient {
           this.sawOfflineDuringApply = true;
         }
         store.set({ deviceOnline: online });
-        if (online) await this.sendHello();
+        if (!online) {
+          this.failWaiters("device_offline", "电脑离线");
+        } else {
+          await this.sendHello();
+        }
         return;
       }
       if (m.t === "error") {
@@ -275,7 +400,10 @@ export class HubClient {
         }
         return;
       }
-      if (m.t === "pong") return;
+      if (m.t === "pong") {
+        this.clearPongWatchdog();
+        return;
+      }
       if (m.t === "from_agent") {
         const dec = await decodeAgentDataDetailed(String(m.data), this.opts.getAuth(), this.deviceId);
         if (!dec.ok) {
@@ -316,10 +444,14 @@ export class HubClient {
     } catch { /* 单帧异常不拖垮连接 */ }
   }
 
-  /** 让所有等待中的请求立即以指定错误结束（电脑离线、凭据失效时不必等 30 秒超时） */
+  /** 让所有等待中的请求立即以指定错误结束（断线、心跳超时、电脑离线、凭据失效时不必等超时） */
   private failWaiters(code: string, message: string): void {
-    for (const w of this.waiters.values()) { clearTimeout(w.timer); w.resolve({ ok: false, code, message }); }
+    const pending = [...this.waiters.values()];
     this.waiters.clear();
+    for (const w of pending) {
+      clearTimeout(w.timer);
+      w.resolve({ ok: false, code, message });
+    }
   }
 
   async sendHello(): Promise<void> {
@@ -345,13 +477,37 @@ export class HubClient {
     return p;
   }
 
-  /** 带 reqId 的请求：等待匹配 ack，默认超时 30s。发送失败立即返回。 */
-  async request(msg: BrowserMsg & { reqId: string }, timeoutMs = 30000): Promise<AckResult> {
-    const sent = await this.send(msg);
-    if (!sent) return { ok: false, code: "invalid", message: "连接未就绪" };
+  /**
+   * 带 reqId 的请求：等待匹配 ack，支持自定义超时（默认 20s）。
+   * - 连接未就绪或发送失败立即返回 disconnected；
+   * - 断线/心跳超时瞬间由 teardownSocket 立即失败返回，绝不挂起；
+   * - 若超时且表面上 socket 仍为 OPEN，自动触发 resumeCheck 探活以快速发现半开连接。
+   */
+  request(
+    msg: BrowserMsg & { reqId: string },
+    timeoutMs = this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+  ): Promise<AckResult> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, code: "disconnected", message: "网络连接未就绪" });
+    }
     return new Promise<AckResult>((resolve) => {
-      const timer = setTimeout(() => { this.waiters.delete(msg.reqId); resolve({ ok: false, code: "busy", message: "等待确认超时" }); }, timeoutMs);
+      const timer = setTimeout(() => {
+        if (!this.waiters.delete(msg.reqId)) return;
+        resolve({ ok: false, code: "timeout", message: "等待服务端确认超时" });
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.resumeCheck();
+        }
+      }, timeoutMs);
       this.waiters.set(msg.reqId, { resolve, timer });
+
+      void this.send(msg).then((sent) => {
+        if (sent) return;
+        const w = this.waiters.get(msg.reqId);
+        if (!w) return;
+        this.waiters.delete(msg.reqId);
+        clearTimeout(w.timer);
+        w.resolve({ ok: false, code: "disconnected", message: "网络连接未就绪" });
+      });
     });
   }
 
