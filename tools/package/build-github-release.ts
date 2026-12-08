@@ -8,7 +8,7 @@ import { zipSync } from "fflate";
 import { APP_VERSION, DEFAULT_UPDATE_REPO } from "../../packages/shared/src/index";
 import { fetchConpty } from "./fetch-conpty";
 import { fetchTerminal } from "./fetch-terminal";
-import { compileAgent, noticeText, RELEASE_DIR, sha256, SRC, TMP_DIR } from "./shared";
+import { compileAgent, guideBytes, noticeText, RELEASE_DIR, sha256, SRC, TMP_DIR } from "./shared";
 
 function argVal(name: string, fallback = ""): string {
   const i = process.argv.indexOf(name);
@@ -132,12 +132,14 @@ async function main(): Promise<void> {
   }, null, 2) + "\n");
   const readmePath = join(SRC, "README.md");
   const readmeBytes = existsSync(readmePath) ? new Uint8Array(readFileSync(readmePath)) : te.encode("# CC-Web Dock\n");
+  const guidePath = join(SRC, "使用说明.txt");
 
   const stdFiles: Record<string, Uint8Array> = {
     ...coreFiles,
     "start.bat": startBat,
     "config.json.example": configExample,
     "README.md": readmeBytes,
+    ...(existsSync(guidePath) ? { "使用说明.txt": guideBytes(readFileSync(guidePath, "utf8")) } : {}),
   };
   const stdName = `claudedock-${tag}-win-x64.zip`;
   const stdZipBytes = zipSync(stdFiles, { level: 6 });
@@ -155,9 +157,19 @@ async function main(): Promise<void> {
   const wtZipBytes = zipSync(wtFiles, { level: 6 });
   writeFileSync(join(outDir, wtName), wtZipBytes);
 
-  // 3. 构建最新 Web 前端静态产物（确保 Hub 内嵌包与独立前端包使用同一份最新 packages/web/dist）
+  // 3. 构建最新 Web 前端静态产物（显式清空本地 .env.local 覆盖变量，防止私有路径或配置打入公开包）
   const webDist = join(SRC, "packages", "web", "dist");
-  const webBuild = Bun.spawnSync([process.execPath, "run", "build:web"], { cwd: SRC, stdout: "inherit", stderr: "inherit" });
+  const webBuild = Bun.spawnSync([process.execPath, "run", "build:web"], {
+    cwd: SRC,
+    env: {
+      ...process.env,
+      VITE_DEV_CONFIG_PATH: "",
+      VITE_HUB_TARGET: "",
+      VITE_UPDATE_REPO: repo,
+    },
+    stdout: "inherit",
+    stderr: "inherit",
+  });
   if (webBuild.exitCode !== 0) process.exit(webBuild.exitCode ?? 1);
   if (!existsSync(join(webDist, "index.html"))) {
     throw new Error(`Web build finished but ${join(webDist, "index.html")} is missing`);
