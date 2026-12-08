@@ -104,7 +104,7 @@ irm https://raw.githubusercontent.com/ZgDaniel/cc-web-dock/main/install-windows.
 
 方式 B：直接下载绿色包解压即用：
 
-1. 前往 [GitHub Releases](https://github.com/ZgDaniel/cc-web-dock/releases/latest) 下载 `claudedock-v1.0.0-win-x64.zip`（标准版）或 `claudedock-v1.0.0-win-x64-wt.zip`（内置便携 Windows Terminal Preview）。
+1. 前往 [GitHub Releases](https://github.com/ZgDaniel/cc-web-dock/releases/latest) 下载 `claudedock-v1.0.1-win-x64.zip`（标准版）或 `claudedock-v1.0.1-win-x64-wt.zip`（内置便携 Windows Terminal Preview）。
 2. 解压至固定目录后双击 `start.bat` 进入交互菜单，按 `[h]` 配置 Hub 地址与设备令牌，按 `[q]` 扫码配对（详细指引见随包 `使用说明.txt`）。
 
 #### 2. Linux x86_64 客户端（VPS / 服务器托管）
