@@ -2,6 +2,26 @@
 
 本文件记录 CC-Web Dock 的版本演进与关键变更。
 
+## v1.1.0 (2027-01-01)
+
+新增 OpenAI Codex CLI 第三引擎全栈集成，修复 `agy >= 1.6.7` Hook 权限弹窗/超时与会话清屏回填问题，并加固大帧同步、产物追踪与 Windows 设备指纹容错。
+
+### 新功能
+
+- **OpenAI Codex CLI (`codex`) 引擎全栈集成**：
+  - 全链路接入共享协议、Agent 守护进程与 Web 工作台，支持自动发现本机 `codex` 可执行文件（含 Windows `.exe`/`.cmd` 优先识别与批处理包装）、新建/续接（`resume --last` / `resume <id>`）与 `doctor` / CLI / 菜单管理。
+  - 通过会话级 `-c hooks.<Event>=...`、`--dangerously-bypass-hook-trust` 与 `-c mcp_servers.claudedock=...` 动态注入生命周期 Hook 及 `send_file` MCP，零修改全局 `~/.codex/hooks.json` 与 `~/.codex/config.toml`；在 `hook-forward` 中自动剥离 Codex 尚不支持的权限扩展字段防止 fail-closed。
+  - 支持多 API 渠道隔离启动（独立 `model_provider` + `env_key` 与 ChatGPT 官方 OAuth 登录态切换共存）、Codex rollout JSONL 思考/正文/上下文窗口解析与 `apply_patch` 补丁产物提取，并在开启 bracketed paste 时自动使用括号粘贴避免单行长输入触发 `paste_burst` 吞掉回车。
+  - Web 工作台新增三引擎选择卡片、Codex 图标与徽章、按引擎筛选渠道及 `/new`、`/review`、`/diff`、`/permissions` 斜杠命令补全。
+
+### 改进与修复
+
+- **修复 `agy >= 1.6.7` `PreToolUse` Hook 触发子代理弹窗与超时**：将 `agyHookStdoutResponse` 中 `PreToolUse` 缺省与异常兜底返回值由 `{"decision":"ask"}` 调整为透传 `{"decision":"allow"}`，并将 `hook-forward` 无 `CLAUDEDOCK_HOOK_URL` 及 `hook.sh` / `hook.cmd` 兜底统一为 `{}`（`Stop` 保持 `{"decision":"stop"}` 不变），解决免审批模式下子代理调用 `invoke_subagent` / `send_message` / `manage_task` 强制单次弹窗及 60 秒超时失败的问题，同时保持普通审批模式安全性与独立运行零干扰。
+- **修复 `agy` 清屏、完整日志回填与排队追问**：新增 `transcript.jsonl` 到 `transcript_full.jsonl` 自动归一化与无缝升级去重（避免截断长回复及重复回放），补齐唤醒冷会话后 `/clear` 与网页端本地清屏衔接重置，并修复回合内排队追问被误去重吞消息的问题。
+- **大帧分片同步与切换会话防串屏**：`HubLink` 对超长 `blocks` 同步/回填帧按 256KB 明文上限顺序分片发送（按 `seq` 升序保证断点续传无损），避免触发 Hub 1MB 帧上限导致丢帧；Web 端 `Virtuoso` 列表按 `sessionId` 重建状态，消除切换会话时的滚动残留。
+- **产物文件识别增强**：`ArtifactTracker` 与前端 `matchMentionedArtifacts` 新增对 Markdown 相对路径/`file://` 链接、反引号相对路径、URL 百分号编码文件名及补丁文件目标的解析提取，使相对路径引用的文档也能准确生成可预览产物卡片。
+- **Windows 设备指纹容错加固**：设备指纹采集新增可靠度判定与退化候选集，Windows 下 `reg` / `whoami` 偶发失败退化为环境变量时不再静默重置 `deviceId` 与配对凭据，待探针恢复正常后自动平滑升级。
+
 ## v1.0.1 (2026-12-08)
 
 聚焦前端交互稳定性、对话阅读体验与 `agy` 默认 OAuth 启动兼容性的维护更新。
