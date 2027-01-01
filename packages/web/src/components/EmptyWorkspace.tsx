@@ -25,6 +25,7 @@ export default function EmptyWorkspace({
         <div className="empty-hero-icons">
           <img src="/gemini.svg" alt="agy" className="empty-hero-icon" />
           <img src="/claude.png" alt="Claude" className="empty-hero-icon" />
+          <img src="/codex.svg" alt="Codex" className="empty-hero-icon" />
         </div>
         <h2 className="empty-title">准备开始新任务</h2>
         <p className="empty-desc">
@@ -51,6 +52,15 @@ export default function EmptyWorkspace({
           >
             <img src="/claude.png" alt="" className="cta-icon" />
             新建 Claude Code 会话
+          </button>
+          <button
+            type="button"
+            className="btn empty-cta"
+            disabled={!state.deviceOnline}
+            onClick={() => onNewSession("codex")}
+          >
+            <img src="/codex.svg" alt="" className="cta-icon" />
+            新建 Codex CLI 会话
           </button>
         </div>
       </div>

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { basename, dirname } from "node:path";
 import type { Block, SessionState } from "@claudedock/shared";
 import { truncateBytes } from "@claudedock/shared";
 import { BlockStore, type BlockInput } from "./block-store";
@@ -12,7 +13,7 @@ export interface BlockEngineOptions {
   store?: BlockStore;
   artifacts?: ArtifactTracker;
   doneMinSeconds?: number;
-  onBlocks?: (blocks: Block[]) => void;
+  onBlocks?: (blocks: Block[], reset?: boolean) => void;
   onState?: (state: SessionState) => void;
   onPush?: (kind: "decision" | "done" | "error") => void;
   getPhoneTexts?: () => Array<string | PhoneTextEntry>;
@@ -90,6 +91,10 @@ export class BlockEngine {
   get contextTokens(): number | undefined {
     return this.reader?.lastContextTokens;
   }
+  /** 最近一步读取到的模型上下文窗口上限（Codex rollout 提供） */
+  get contextWindow(): number | undefined {
+    return this.reader?.lastContextWindow;
+  }
   /** 最近一步模型名（优先 Hook 上报，兜底 JSONL 记录） */
   get detectedModel(): string | undefined {
     return this.model ?? this.reader?.lastModel;
@@ -138,9 +143,58 @@ export class BlockEngine {
   }
 
   private ensureReader(path?: string): JsonlReader | null {
-    if (path && path !== this.transcriptPath) { this.transcriptPath = path; this.reader = new JsonlReader(path); }
+    if (path && path !== this.transcriptPath) {
+      const prevPath = this.transcriptPath;
+      const prevReader = this.reader;
+      this.transcriptPath = path;
+      const nextReader = new JsonlReader(path);
+      // 同对话从 compact transcript.jsonl 升级到 transcript_full.jsonl 时继承去重集，防止重复刷出旧思考/正文块
+      if (
+        prevPath
+        && prevReader
+        && dirname(prevPath) === dirname(path)
+        && ((basename(prevPath) === "transcript.jsonl" && basename(path) === "transcript_full.jsonl")
+          || (basename(prevPath) === "transcript_full.jsonl" && basename(path) === "transcript.jsonl"))
+      ) {
+        nextReader.carryOverFrom(prevReader);
+        if (this.seededHistoryPaths.has(prevPath)) this.seededHistoryPaths.add(path);
+      }
+      this.reader = nextReader;
+    }
     if (!this.reader && this.transcriptPath) this.reader = new JsonlReader(this.transcriptPath);
     return this.reader;
+  }
+
+  /** 在无翻译事件（如 agy 的 PostInvocation / 后续 PreInvocation）时仍同步底层会话 ID、模型与 transcriptPath */
+  syncTranscriptContext(ctx: { sessionId?: string; transcriptPath?: string; model?: string }): void {
+    if (ctx.sessionId) this.claudeSessionId = ctx.sessionId;
+    if (ctx.model) this.model = ctx.model;
+    if (ctx.transcriptPath) this.ensureReader(ctx.transcriptPath);
+  }
+
+  /** 清空当前会话的时间线与上下文状态，并向所有在线浏览器广播 reset=true */
+  clearConversation(opts: { receivedAt?: number; emitNotice?: boolean; clearTranscript?: boolean } = {}): void {
+    const now = opts.receivedAt ?? Date.now();
+    this.store.clear();
+    this.toolBlockByUseId.clear();
+    this.aliasByMessage.clear();
+    this.seededHistoryPaths.clear();
+    this.lastAssistantBlockId = null;
+    this.pendingFinal = null;
+    this.pendingStopFinal = false;
+    this.turnStartedAt = 0;
+    this.firstPromptTopic = undefined;
+    if (opts.clearTranscript) {
+      this.claudeSessionId = undefined;
+      this.transcriptPath = undefined;
+      this.reader = null;
+    }
+    this._state = { phase: "idle", since: now, activeTools: 0 };
+    try { this.opts.onState?.(this.state); } catch { /* ignore */ }
+    if (opts.emitNotice !== false) {
+      this.store.upsert({ id: `n-clear-${++this.counter}`, ts: now, kind: "notice", level: "info", text: "会话已清空" });
+    }
+    try { this.opts.onBlocks?.(this.store.all(), true); } catch { /* ignore */ }
   }
 
   /**
@@ -173,6 +227,7 @@ export class BlockEngine {
         const id = h.messageId ? `a-${h.messageId}` : `h-a-${++this.counter}`;
         const b = this.upsert({ id, ts, kind: "assistant", markdown: truncateBytes(h.text, 65536), final: false });
         this.lastAssistantBlockId = b.id;
+        try { this.opts.artifacts?.observeFinalMessage(h.text); } catch { /* ignore */ }
       }
     }
     return items.length;
@@ -239,11 +294,15 @@ export class BlockEngine {
       switch (event) {
         case "SessionStart": {
           const source = s(body.source);
+          if (source === "clear") {
+            const hasNewTranscript = Boolean(tp && tp !== prevTranscriptPath);
+            this.clearConversation({ receivedAt, emitNotice: true, clearTranscript: !hasNewTranscript });
+            if (tp) this.ensureReader(tp);
+            break;
+          }
           if (tp) this.ensureReader(tp);
           if (source === "resume" && this.transcriptPath) {
             this.seedHistoryFromTranscript(this.transcriptPath, this.claudeSessionId, { limit: 50, receivedAt });
-          } else if (source === "clear") {
-            this.upsert({ id: `n-clear-${++this.counter}`, ts: receivedAt, kind: "notice", level: "info", text: "会话已清空" });
           }
           this.setState("idle");
           break;
@@ -315,7 +374,9 @@ export class BlockEngine {
           const fmt = formatTool(name, body.tool_input, this.cwd);
           const endedAt = receivedAt;
           const startedAt = existing && existing.kind === "tool" ? existing.startedAt : receivedAt;
-          const durationMs = typeof body.duration_ms === "number" ? body.duration_ms : (existing ? endedAt - startedAt : undefined);
+          const durationMs = typeof body.duration_ms === "number"
+            ? Math.max(0, body.duration_ms)
+            : (existing ? Math.max(0, endedAt - startedAt) : undefined);
           const full = fullResultText(body.tool_response);
           const hasFull = !!full && full !== "null" && full !== "{}";
           if (hasFull) this.store.putFull(id, full);
@@ -414,6 +475,11 @@ export class BlockEngine {
           this.upsert({ id: `n-sf-${++this.counter}`, ts: receivedAt, kind: "notice", level: "error", text: s(body.error) ?? "error" });
           this.setState("idle");
           try { this.opts.onPush?.("error"); } catch { /* ignore */ }
+          break;
+        }
+        case "Interrupt": {
+          this.readJsonlNow();
+          this.markInterruptedToIdle(true);
           break;
         }
         case "SessionEnd": this.setState("ended"); break;

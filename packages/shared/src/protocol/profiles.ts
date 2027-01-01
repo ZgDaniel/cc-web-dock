@@ -8,8 +8,8 @@ export const ProfileSummarySchema = z.object({
   name: z.string().min(1).max(160),
   url: z.string().max(1024),
   model: z.string().max(256),
-  /** 可选适用引擎标签（未设置则在 Claude 与 agy 下均显示） */
-  engine: z.enum(["claude", "agy"]).optional(),
+  /** 可选适用引擎标签（未设置则在 Claude、agy 与 Codex 下均显示） */
+  engine: z.enum(["claude", "agy", "codex"]).optional(),
   /** 脱敏后的 Key 提示（如 sk-****47），绝不含明文 Key */
   keyHint: z.string().max(64),
   valid: z.boolean(),
@@ -27,7 +27,7 @@ export const ProfileBrowserMsgSchemas = [
     /** 编辑已有渠道时留空或省略表示保留原 Key 不变 */
     key: z.string().max(4096).optional(),
     model: z.string().min(1).max(256),
-    engine: z.enum(["claude", "agy"]).nullable().optional(),
+    engine: z.enum(["claude", "agy", "codex"]).nullable().optional(),
   }),
   z.object({ type: z.literal("profile.delete"), v: v1, reqId: id, name: z.string().min(1).max(160) }),
   z.object({ type: z.literal("profile.models"), v: v1, reqId: id, name: z.string().min(1).max(160) }),

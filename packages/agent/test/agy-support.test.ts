@@ -7,8 +7,8 @@ import { DEFAULT_CONFIG } from "../src/config";
 import { defaultCheckAgy } from "../src/daemon/launcher";
 import { deleteEnvCaseInsensitive } from "../src/env";
 import { handleMcpMessage } from "../src/mcp-bridge";
-import { AgyHookAdapter, agyHookStdoutResponse, extractAgyUserText } from "../src/session/agy-adapter";
-import { buildAgyHookScriptCmd, buildAgyHooksJson, ensureAgyBridgePlugin } from "../src/session/agy-plugin";
+import { AgyHookAdapter, agyHookStdoutResponse, extractAgyUserText, resolveAgyTranscriptPath } from "../src/session/agy-adapter";
+import { buildAgyHookScriptCmd, buildAgyHookScriptSh, buildAgyHooksJson, ensureAgyBridgePlugin } from "../src/session/agy-plugin";
 import { ArtifactTracker } from "../src/session/artifacts";
 import { BlockEngine } from "../src/session/block-engine";
 import { buildAgyArgs, buildClaudeEnv, NESTED_ENV, parseSessionArgs, trustOptionArrowKey } from "../src/session/host";
@@ -53,8 +53,14 @@ describe("agy-plugin", () => {
       expect(winJson).not.toContain("hook.cmd");
       expect(winJson).toContain('\\"C:\\\\Program Files\\\\Claude Dock\\\\claudedock.exe\\" hook-forward --engine agy --event PreToolUse --from-env');
 
+      const shScript = buildAgyHookScriptSh(["/usr/local/bin/claudedock"]);
+      expect(shScript).toContain('echo "{}"');
+      expect(shScript).not.toContain('"decision":"ask"');
+
       const cmdScript = buildAgyHookScriptCmd(["C:\\Program Files\\Claude Dock\\claudedock.exe"]);
       expect(cmdScript).toContain("chcp 65001 >nul");
+      expect(cmdScript).toContain("echo {}");
+      expect(cmdScript).not.toContain('"decision":"ask"');
       expect(cmdScript).toContain('"C:\\Program Files\\Claude Dock\\claudedock.exe" hook-forward');
       expect(cmdScript).not.toContain('\\"');
     } finally {
@@ -74,7 +80,7 @@ describe("agy-plugin", () => {
       stderr: "pipe",
     });
     expect(pre.exitCode).toBe(0);
-    expect(JSON.parse(new TextDecoder().decode(pre.stdout))).toEqual({ decision: "ask" });
+    expect(JSON.parse(new TextDecoder().decode(pre.stdout))).toEqual({});
 
     const post = Bun.spawnSync([process.execPath, mainTs, "hook-forward", "--engine", "agy", "--event", "PostToolUse", "--from-env"], {
       env: cleanEnv,
@@ -157,9 +163,11 @@ describe("agy-adapter & jsonl-reader & block-engine", () => {
   });
 
   test("agyHookStdoutResponse returns valid decisions", () => {
-    expect(JSON.parse(agyHookStdoutResponse("PreToolUse", "{}"))).toEqual({ decision: "ask" });
+    expect(JSON.parse(agyHookStdoutResponse("PreToolUse", "{}"))).toEqual({ decision: "allow" });
+    expect(JSON.parse(agyHookStdoutResponse("PreToolUse", "not-json"))).toEqual({ decision: "allow" });
     expect(JSON.parse(agyHookStdoutResponse("PreToolUse", '{"decision":"deny","reason":"no"}'))).toEqual({ decision: "deny", reason: "no" });
     expect(JSON.parse(agyHookStdoutResponse("Stop", "{}"))).toEqual({ decision: "stop" });
+    expect(JSON.parse(agyHookStdoutResponse("Stop", "not-json"))).toEqual({ decision: "stop" });
     expect(JSON.parse(agyHookStdoutResponse("PostToolUse", "{}"))).toEqual({});
   });
 
@@ -381,6 +389,84 @@ describe("agy-adapter & jsonl-reader & block-engine", () => {
 
       const hist = new JsonlReader(tp).readHistory(10);
       expect(hist[0]).toEqual({ kind: "user", text: "无 source 用户提问" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("agy resume 后 /clear 检测、网页本地清屏衔接、transcript_full 归一化与回合内排队提问不吞消息", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cd-agy-clear-"));
+    try {
+      const logsDir = join(dir, "logs");
+      mkdirSync(logsDir, { recursive: true });
+      const compactTp = join(logsDir, "transcript.jsonl");
+      const fullTp = join(logsDir, "transcript_full.jsonl");
+      writeFileSync(compactTp, JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "截断版", truncated_fields: ["content"] }) + "\n", "utf8");
+      // 尚未存在 transcript_full.jsonl 时回退 compact
+      expect(resolveAgyTranscriptPath(compactTp)).toBe(compactTp);
+      writeFileSync(fullTp, JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "完整未截断回复" }) + "\n", "utf8");
+      // 存在同目录 transcript_full.jsonl 时自动归一到完整文件
+      expect(resolveAgyTranscriptPath(compactTp)).toBe(fullTp);
+
+      // 1. 唤醒冷会话（带 initialRootConvId）后在终端执行 /clear：agy 直到下一条提问才发 SessionStart(newId)
+      const adapter1 = new AgyHookAdapter({ continueLast: true, initialRootConvId: "conv-old" });
+      const evClear = adapter1.translate("SessionStart", {
+        conversationId: "conv-new",
+        rootConversationId: "conv-new",
+        transcriptPath: compactTp,
+      });
+      expect(evClear).toHaveLength(1);
+      expect(evClear[0]?.event).toBe("SessionStart");
+      expect(evClear[0]?.body.source).toBe("clear");
+      expect(evClear[0]?.body.transcript_path).toBe(fullTp);
+
+      // 回合中排队发送的新提问（invocationNum > 0 且 lastUserInput 变化）不得被吞掉
+      const ev1 = adapter1.translate("PreInvocation", {
+        conversationId: "conv-new",
+        rootConversationId: "conv-new",
+        invocationNum: 0,
+        lastUserInput: "<USER_REQUEST>\n第一句\n</USER_REQUEST>",
+      });
+      expect(ev1).toHaveLength(1);
+      // 同一步重复 lastUserInput 去重
+      expect(adapter1.translate("PreInvocation", {
+        conversationId: "conv-new",
+        rootConversationId: "conv-new",
+        invocationNum: 1,
+        lastUserInput: "<USER_REQUEST>\n第一句\n</USER_REQUEST>",
+      })).toHaveLength(0);
+      // 排队追问 invocationNum=2 且内容变化 -> 正常生成 UserPromptSubmit
+      const evQueued = adapter1.translate("PreInvocation", {
+        conversationId: "conv-new",
+        rootConversationId: "conv-new",
+        invocationNum: 2,
+        lastUserInput: "<USER_REQUEST>\n排队追问\n</USER_REQUEST>",
+      });
+      expect(evQueued).toHaveLength(1);
+      expect(evQueued[0]?.body.prompt).toBe("排队追问");
+
+      // 2. 网页端主动发送 /clear 后 noteLocalClear：后续新会话 SessionStart 作为 startup 衔接，不重复 clear
+      const adapter2 = new AgyHookAdapter({ continueLast: true, initialRootConvId: "conv-a" });
+      adapter2.noteLocalClear();
+      const evAfterLocal = adapter2.translate("SessionStart", {
+        conversationId: "conv-b",
+        rootConversationId: "conv-b",
+        transcriptPath: fullTp,
+      });
+      expect(evAfterLocal[0]?.body.source).toBe("startup");
+
+      // 3. BlockEngine.syncTranscriptContext 在无翻译事件时也能绑定 transcript 并无缝升级到 full
+      const engine = new BlockEngine({ cwd: dir });
+      engine.syncTranscriptContext({ sessionId: "conv-b", transcriptPath: compactTp, model: "gemini-4-neon" });
+      engine.readJsonlNow();
+      expect(engine.store.all().find((b) => b.kind === "assistant")?.markdown).toBe("截断版");
+      // 升级到 transcript_full.jsonl：原位更新为完整版而不新增重复块
+      engine.syncTranscriptContext({ sessionId: "conv-b", transcriptPath: fullTp });
+      engine.readJsonlNow();
+      const asstBlocks = engine.store.all().filter((b) => b.kind === "assistant");
+      expect(asstBlocks).toHaveLength(1);
+      expect(asstBlocks[0]?.kind === "assistant" && asstBlocks[0].markdown).toBe("完整未截断回复");
+      engine.dispose();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

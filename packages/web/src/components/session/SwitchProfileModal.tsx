@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { AgentEngine } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
+import { engineMeta } from "../../lib/engine";
 import { switchSessionProfile } from "../../lib/wake";
 import { useStore } from "../../state/store";
 import ProfileSelector from "./ProfileSelector";
@@ -74,8 +75,8 @@ export default function SwitchProfileModal({
 
         <div className="modal-body">
           <div className="switch-prof-summary">
-            <span className={`badge ${target.engine === "agy" ? "badge-agy" : "badge-claude"}`}>
-              {target.engine === "agy" ? "agy" : "Claude"}
+            <span className={`badge ${engineMeta(target.engine).badgeClass}`}>
+              {engineMeta(target.engine).shortName}
             </span>
             <span className="switch-prof-title" title={target.title}>{target.title}</span>
             <span className={`badge ${target.isLive ? "" : "badge-sleeping"}`}>

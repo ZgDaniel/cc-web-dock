@@ -3,9 +3,10 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import hljs from "highlight.js/lib/common";
 import { diffLines } from "diff";
-import type { AgentEngine, Block } from "@claudedock/shared";
+import type { AgentEngine, ArtifactItem, Block } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
+import { engineMeta } from "../../lib/engine";
 import { CATEGORY_ICON, decisionRecordLabel, dirShortName, formatClock, formatDuration } from "../../lib/format";
 import { formatFileSize } from "../../lib/file-transfer";
 import { parseMacroDisplay, stripPastedContentTags } from "../../lib/slash-macros";
@@ -168,6 +169,24 @@ export const MARKDOWN_COMPONENTS: Components = {
   table(props) { return <div className="md-table-wrap"><table>{props.children}</table></div>; },
 };
 
+/** 匹配本轮回复 Markdown 中提到的真实产物文件（兼容相对路径链接、文件名与 URL 百分号编码） */
+export function matchMentionedArtifacts(markdown: string, artifacts: ArtifactItem[]): ArtifactItem[] {
+  if (!markdown || artifacts.length === 0) return [];
+  return artifacts
+    .filter((a) => {
+      if (!a.exists) return false;
+      if (markdown.includes(a.path) || markdown.includes(a.name)) return true;
+      try {
+        const enc = encodeURIComponent(a.name);
+        if (enc !== a.name && markdown.includes(enc)) return true;
+        const uri = encodeURI(a.name);
+        if (uri !== a.name && markdown.includes(uri)) return true;
+      } catch { /* ignore */ }
+      return false;
+    })
+    .slice(0, 6);
+}
+
 export const AssistantBlock = memo(function AssistantBlock({
   block,
   sessionId,
@@ -180,15 +199,13 @@ export const AssistantBlock = memo(function AssistantBlock({
   onOpenFile?: (path: string, name?: string) => void;
 }) {
   const artifacts = useSessionArtifacts(sessionId);
-  const mentioned = block.final && onOpenFile && artifacts.length > 0
-    ? artifacts.filter((a) => a.exists && (block.markdown.includes(a.path) || block.markdown.includes(a.name))).slice(0, 6)
-    : [];
-  const isAgy = engine === "agy";
+  const mentioned = block.final && onOpenFile ? matchMentionedArtifacts(block.markdown, artifacts) : [];
+  const eng = engineMeta(engine);
 
   return (
     <div className="blk blk-assistant-row">
       <div className="msg-avatar-wrap" aria-hidden="true">
-        <img src={isAgy ? "/gemini.svg" : "/claude.png"} alt="" className="msg-avatar" />
+        <img src={eng.icon} alt="" className="msg-avatar" />
       </div>
       <div className="blk-assistant md">
         <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
@@ -249,12 +266,10 @@ export const AssistantTurnBlock = memo(function AssistantTurnBlock({
 
   const artifacts = useSessionArtifacts(sessionId);
   const statusInfo = assistantTurnStatusLabel(item, { isLastTurn, sessionBusy, sessionPhaseKnown });
-  const mentioned = !statusInfo.running && onOpenFile && artifacts.length > 0 && item.allAssistantMarkdown
-    ? artifacts
-      .filter((a) => a.exists && (item.allAssistantMarkdown.includes(a.path) || item.allAssistantMarkdown.includes(a.name)))
-      .slice(0, 6)
+  const mentioned = !statusInfo.running && onOpenFile && item.allAssistantMarkdown
+    ? matchMentionedArtifacts(item.allAssistantMarkdown, artifacts)
     : [];
-  const isAgy = engine === "agy";
+  const eng = engineMeta(engine);
 
   function copyTurnMarkdown() {
     if (!item.allAssistantMarkdown) return;
@@ -268,7 +283,7 @@ export const AssistantTurnBlock = memo(function AssistantTurnBlock({
   return (
     <div className="blk blk-assistant-row blk-assistant-turn-row">
       <div className="msg-avatar-wrap" aria-hidden="true">
-        <img src={isAgy ? "/gemini.svg" : "/claude.png"} alt="" className="msg-avatar" />
+        <img src={eng.icon} alt="" className="msg-avatar" />
       </div>
       <div className="blk-assistant blk-assistant-turn">
         {item.segments.map((seg) => {

@@ -138,8 +138,9 @@ export async function runMenu(deps: MenuDeps = {}): Promise<number> {
   const health = await localHealth(home);
   const name = deviceName(cfg);
   const hubText = health ? (health.hub === "connected" ? "已连接" : health.hub === "error" ? "错误" : "连接中") : "未知";
+  const formatEngineLabel = (e: string) => (e === "agy" ? "Antigravity (agy)" : e === "codex" ? "Codex CLI" : "Claude Code");
   const printHeader = (link: string) => {
-    const engineLabel = cfg.defaultEngine === "agy" ? "Antigravity (agy)" : "Claude Code";
+    const engineLabel = formatEngineLabel(cfg.defaultEngine);
     io.print(`Claude Dock ${APP_VERSION}  设备：${name}  默认引擎：${engineLabel}`);
     io.print(`守护进程：${health ? `运行中（${health.pid ?? "?"}）` : "未运行"}  Hub：${hubText}`);
     io.print(`访问链接：${link}（已保存到 ${join("state", "access-url.txt")}）`);
@@ -200,9 +201,9 @@ export async function runMenu(deps: MenuDeps = {}): Promise<number> {
           break;
         }
         case "engine": {
-          cfg.defaultEngine = cfg.defaultEngine === "agy" ? "claude" : "agy";
+          cfg.defaultEngine = cfg.defaultEngine === "claude" ? "agy" : cfg.defaultEngine === "agy" ? "codex" : "claude";
           saveConfig(home, cfg);
-          io.print(`默认引擎已切换为：${cfg.defaultEngine === "agy" ? "Antigravity (agy)" : "Claude Code"}`);
+          io.print(`默认引擎已切换为：${formatEngineLabel(cfg.defaultEngine)}`);
           break;
         }
         case "qr": await showQr(writeAccessUrl(home, loadConfig(home), ensureIdentity(home))); break;

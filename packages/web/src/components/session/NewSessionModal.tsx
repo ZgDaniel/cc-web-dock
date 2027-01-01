@@ -144,6 +144,16 @@ export default function NewSessionModal({
                   <div className="engine-card-name">Claude Code</div>
                 </div>
               </button>
+              <button
+                type="button"
+                className={engine === "codex" ? "engine-card active" : "engine-card"}
+                onClick={() => switchEngine("codex")}
+              >
+                <img src="/codex.svg" alt="" className="engine-icon" />
+                <div className="engine-card-text">
+                  <div className="engine-card-name">Codex CLI</div>
+                </div>
+              </button>
             </div>
 
             <ProfileSelector

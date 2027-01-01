@@ -142,7 +142,7 @@ export class Registry {
         if (typeof msg.sessionId !== "string") return;
         const entry: HostEntry = {
           sessionId: msg.sessionId, ws, cwd: String(msg.cwd ?? ""), origin: msg.origin === "phone" ? "phone" : "pc",
-          ...(msg.engine === "agy" || msg.engine === "claude" ? { engine: msg.engine } : {}),
+          ...(msg.engine === "agy" || msg.engine === "claude" || msg.engine === "codex" ? { engine: msg.engine } : {}),
           hostPid: Number(msg.hostPid ?? 0), startedAt: Number(msg.startedAt ?? Date.now()),
         };
         const prev = this.hosts.get(msg.sessionId);

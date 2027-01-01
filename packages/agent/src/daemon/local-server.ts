@@ -67,7 +67,7 @@ export interface LocalServerHandlers {
   getSessions?: () => unknown[];
   onHostMessage?: (ws: HostWs, msg: unknown) => void;
   onHostClose?: (ws: HostWs) => void;
-  onOpen?: (body: { cwd: string; continueLast: boolean; origin: string; engine?: "claude" | "agy" }) => Promise<{ ok: boolean; code?: string; sessionId?: string; message?: string }>;
+  onOpen?: (body: { cwd: string; continueLast: boolean; origin: string; engine?: "claude" | "agy" | "codex" }) => Promise<{ ok: boolean; code?: string; sessionId?: string; message?: string }>;
   onFileSend?: (body: FileSendRequest) => Promise<FileSendResponse>;
   onReloadIdentity?: () => Promise<void> | void;
   onPtyWrite?: (body: { sessionId: string; data: string }) => Promise<boolean> | boolean;
@@ -122,7 +122,7 @@ export function createLocalServer(opts: {
           const body = (await req.json().catch(() => null)) as { cwd?: unknown; continueLast?: unknown; origin?: unknown; engine?: unknown } | null;
           if (!body || typeof body.cwd !== "string") return json(400, { ok: false, code: "invalid" });
           if (!handlers.onOpen) return json(501, { ok: false, code: "not_implemented" });
-          const eng = body.engine === "agy" ? "agy" : body.engine === "claude" ? "claude" : undefined;
+          const eng = body.engine === "agy" ? "agy" : body.engine === "claude" ? "claude" : body.engine === "codex" ? "codex" : undefined;
           const r = await handlers.onOpen({ cwd: body.cwd, continueLast: body.continueLast === true, origin: typeof body.origin === "string" ? body.origin : "pc", ...(eng ? { engine: eng } : {}) });
           return json(r.ok ? 200 : 400, r);
         }

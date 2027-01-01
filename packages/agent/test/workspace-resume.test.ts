@@ -63,8 +63,12 @@ describe("WorkspaceStore", () => {
     ws.applyUpdate({ op: "session.group", sessionId: "slot-work", groupId: "g1" });
     ws.applyUpdate({ op: "session.alias", sessionId: "slot-work", alias: "后端架构" });
     ws.applyUpdate({ op: "session.profile", sessionId: "slot-work", profile: "Any-gemini-neon", subModel: "gemini-3.8-flash" });
-    // /clear 后底层 ID 更新
-    ws.noteSessionSummary(makeSummary({ sessionId: "slot-work", claudeSessionId: "conv-v2", topic: "部署服务", lastSeq: 5 }));
+    // /clear 后底层 ID 更新且 topic 为空时清除旧 topic（保留自定义别名与分组）
+    ws.noteSessionSummary(makeSummary({ sessionId: "slot-work", claudeSessionId: "conv-v2", lastSeq: 5 }));
+    expect(ws.snapshot().sessions["slot-work"]?.topic).toBeUndefined();
+    expect(ws.snapshot().sessions["slot-work"]?.alias).toBe("后端架构");
+    // 产生新主题后同步写入
+    ws.noteSessionSummary(makeSummary({ sessionId: "slot-work", claudeSessionId: "conv-v2", topic: "部署服务", lastSeq: 6 }));
     // 休眠 / 进程退出 -> 保留在原分组中，指向最新 conv-v2
     ws.noteSessionRemoved("slot-work");
 

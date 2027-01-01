@@ -61,13 +61,15 @@ export interface InputHandlerOptions {
   write: (s: string) => void;
   submitDelayMs?: number;
   getApplicationCursorKeys?: () => boolean;
+  getBracketedPaste?: () => boolean;
 }
 
-/** 手机输入（P10-S3 完整版）：pc_typing 由宿主在调用前判定；此处处理 / 特例与多行括号粘贴 */
+/** 手机输入（P10-S3 完整版）：pc_typing 由宿主在调用前判定；此处处理 / 特例与括号粘贴 */
 export class InputHandler {
   private writeFn: (s: string) => void;
   private submitDelayMs: number;
   private getApp: () => boolean;
+  private getBracketedPaste: () => boolean;
   /** 手机发出的文字队列（供 P8 origin 判定） */
   readonly phoneTexts: string[] = [];
 
@@ -75,6 +77,7 @@ export class InputHandler {
     this.writeFn = opts.write;
     this.submitDelayMs = opts.submitDelayMs ?? 80;
     this.getApp = opts.getApplicationCursorKeys ?? (() => false);
+    this.getBracketedPaste = opts.getBracketedPaste ?? (() => false);
   }
 
   /** submit=false：只把文字送进终端、不回车（键盘面板的输入法页，P18-S3） */
@@ -85,10 +88,13 @@ export class InputHandler {
     }
     this.phoneTexts.push(text);
     if (this.phoneTexts.length > 50) this.phoneTexts.splice(0, this.phoneTexts.length - 50);
-    // 只输入 "/" 时不追加回车：Claude 的命令补全列表出现在终端面板里
+    // 只输入 "/" 时不追加回车：命令补全列表出现在终端面板里
     if (text === "/") { this.writeFn("/"); return; }
-    // 多行用括号粘贴写入（P1-S7 已验证多行可用）
-    this.writeFn(text.includes("\n") ? `\x1b[200~${text}\x1b[201~` : text);
+    // 多行始终走括号粘贴；当终端开启 bracketed paste 且为非斜杠命令的多字符文本时，单行也走括号粘贴，
+    // 避免 Codex 等 TUI 触发无括号 paste_burst 检测窗口而吞掉随后的 \r 回车键
+    const useBracketed = text.includes("\n")
+      || (this.getBracketedPaste() && text.length > 1 && !text.startsWith("/"));
+    this.writeFn(useBracketed ? `\x1b[200~${text}\x1b[201~` : text);
     await Bun.sleep(this.submitDelayMs);
     this.writeFn("\r");
   }

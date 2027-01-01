@@ -1,6 +1,7 @@
 import { test, expect, afterAll } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { decrypt, parseAgentMsg, type Block } from "@claudedock/shared";
 import { createHub } from "../../hub/src/hub";
 import { HubLink } from "../src/daemon/hub-link";
 import { tmpDir, cleanupDir, waitFor } from "./util";
@@ -108,4 +109,85 @@ test("P18-S11：发往浏览器的消息先按网页同一份格式校验，不�
     expect(frames.length).toBe(1);
     expect(frames[0]).toContain("snapshot");
   } finally { ws.close(); link.stop(); hub.stop(); }
+});
+
+test("超大 blocks 同步载荷（明文 > 1MB）经 HubLink 自动分片加密传输，不触发 Hub 1MB 丢帧", async () => {
+  const deviceId = "pc-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const hub = startHub();
+  const link = new HubLink({
+    hubUrl: `ws://127.0.0.1:${hub.port}/agent`,
+    deviceId,
+    deviceToken: DEVICE_TOKEN,
+    deviceKey: "a".repeat(64),
+    accessToken: "b".repeat(64),
+    e2eKey: E2E_KEY,
+    e2e: true,
+    name: "test-pc",
+    reconnectBaseMs: 100,
+    reconnectMaxMs: 500,
+    onBrowserMsg: () => {},
+  });
+  link.connect();
+  await waitFor(() => link.state === "connected", 8000);
+
+  const got: string[] = [];
+  const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/ws`);
+  await new Promise<void>((res, rej) => { ws.onopen = () => res(); ws.onerror = () => rej(new Error("ws err")); setTimeout(() => rej(new Error("timeout")), 5000); });
+  ws.send(JSON.stringify({ t: "auth", accessToken: "b".repeat(64) }));
+  ws.onmessage = (ev) => got.push(String(ev.data));
+  await waitFor(() => got.some((s) => s.includes('"authed"')), 8000);
+
+  try {
+    // 构造 30 个 45KB assistant 块（总计 > 1.3MB 明文，未分片经 base64url 后 > 1.8MB 必然触发 Hub frame too large）
+    const bigBlocks: Block[] = Array.from({ length: 30 }, (_, i) => ({
+      id: `a-${i + 1}`,
+      seq: i + 1,
+      order: i + 1,
+      ts: 1000 + i,
+      kind: "assistant",
+      markdown: `block-${i + 1}-` + "x".repeat(45 * 1024),
+      final: true,
+    }));
+    await link.sendToBrowser("*", {
+      type: "blocks",
+      v: 1,
+      sessionId: "22222222-2222-4222-8222-222222222222",
+      reset: true,
+      blocks: bigBlocks,
+    });
+
+    const receivedBlocks: Block[] = [];
+    const resetFlags: boolean[] = [];
+    await waitFor(async () => {
+      const frames = got.filter((s) => s.includes('"from_agent"'));
+      if (frames.length < 2) return false;
+      let count = 0;
+      for (const f of frames) {
+        const data = (JSON.parse(f) as { data: string }).data;
+        const plain = await decrypt(E2E_KEY, deviceId, data);
+        const parsed = parseAgentMsg(plain);
+        if (parsed.ok && parsed.data.type === "blocks") count += parsed.data.blocks.length;
+      }
+      return count === bigBlocks.length;
+    }, 10000);
+
+    for (const f of got.filter((s) => s.includes('"from_agent"'))) {
+      const data = (JSON.parse(f) as { data: string }).data;
+      const plain = await decrypt(E2E_KEY, deviceId, data);
+      const parsed = parseAgentMsg(plain);
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok && parsed.data.type === "blocks") {
+        resetFlags.push(parsed.data.reset);
+        receivedBlocks.push(...parsed.data.blocks);
+      }
+    }
+    expect(resetFlags.length).toBeGreaterThanOrEqual(4);
+    expect(resetFlags[0]).toBe(true);
+    expect(resetFlags.slice(1).every((r) => r === false)).toBe(true);
+    expect(receivedBlocks.map((b) => b.id)).toEqual(bigBlocks.map((b) => b.id));
+  } finally {
+    ws.close();
+    link.stop();
+    hub.stop();
+  }
 });

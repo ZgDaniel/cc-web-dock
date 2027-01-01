@@ -152,3 +152,51 @@ test("忽略 Claude 内部 <task-notification> 伪用户输入与无 SubagentSta
   expect(subs[0]?.kind === "subagent" && subs[0].status).toBe("done");
   e.dispose();
 });
+
+test("SessionStart(source=clear) 清空旧对话块与主题并广播 reset=true，后续新对话正常累加", () => {
+  const d = tmpDir("engine-clear");
+  try {
+    const tp1 = join(d, "old.jsonl");
+    const tp2 = join(d, "new.jsonl");
+    writeFileSync(tp1, JSON.stringify({ type: "assistant", message: { id: "m1", usage: { input_tokens: 1200 }, content: [{ type: "text", text: "旧回复" }] } }) + "\n", "utf8");
+    writeFileSync(tp2, "", "utf8");
+
+    const broadcasts: Array<{ reset: boolean; count: number; kinds: string[] }> = [];
+    const e = new BlockEngine({
+      cwd: d,
+      onBlocks: (blocks, reset = false) => broadcasts.push({ reset, count: blocks.length, kinds: blocks.map((b) => b.kind) }),
+    });
+
+    e.handleEvent("SessionStart", { session_id: "s-old", transcript_path: tp1, source: "startup" }, 1000);
+    e.handleEvent("UserPromptSubmit", { prompt: "旧问题", transcript_path: tp1 }, 1100);
+    e.handleEvent("Stop", { last_assistant_message: "旧回复", transcript_path: tp1 }, 1200);
+    expect(e.store.all().length).toBeGreaterThanOrEqual(2);
+    expect(e.topic).toBe("旧问题");
+    expect(e.contextTokens).toBe(1200);
+
+    // 触发 /clear -> SessionStart(source=clear)
+    e.handleEvent("SessionStart", { session_id: "s-new", transcript_path: tp2, source: "clear" }, 2000);
+    const afterClear = e.store.all();
+    expect(afterClear).toHaveLength(1);
+    expect(afterClear[0]?.kind === "notice" && afterClear[0].text).toBe("会话已清空");
+    expect(e.topic).toBeUndefined();
+    expect(e.contextTokens).toBeUndefined();
+    expect(e.claudeSessionId).toBe("s-new");
+    expect(broadcasts.some((b) => b.reset === true && b.count === 1 && b.kinds[0] === "notice")).toBe(true);
+
+    // 清空后的新对话正常写入，不残留旧记录
+    e.handleEvent("UserPromptSubmit", { prompt: "新问题", transcript_path: tp2 }, 2100);
+    expect(e.topic).toBe("新问题");
+    expect(e.store.all().map((b) => b.kind)).toEqual(["notice", "user"]);
+    e.dispose();
+  } finally { cleanupDir(d); }
+});
+
+test("时钟回拨导致 endedAt < startedAt 时 durationMs 钳制为 0 不触发 schema 拒发", () => {
+  const { e } = make();
+  e.handleEvent("PreToolUse", { tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "skew-1" }, 5000);
+  e.handleEvent("PostToolUse", { tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "skew-1", tool_response: "ok" }, 4000);
+  const tb = e.store.all().find((b) => b.kind === "tool");
+  expect(tb && tb.kind === "tool" && tb.durationMs).toBe(0);
+  e.dispose();
+});

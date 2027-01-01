@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { AgentEngine, ProfileSummary } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
+import { engineMeta } from "../../lib/engine";
 import { shortHost } from "../../lib/format";
 import { useStore } from "../../state/store";
 
@@ -92,7 +93,7 @@ export default function ProfileSelector({
         >
           <div className="profile-option-top">
             <span className="profile-option-name">
-              {engine === "agy" ? "Google OAuth 官方登录" : "系统默认"}
+              {engineMeta(engine).defaultAuthLabel}
             </span>
             <span className="badge">默认</span>
           </div>
@@ -109,8 +110,8 @@ export default function ProfileSelector({
               <span className="profile-option-name">{p.name}</span>
               {currentProfile && p.name === currentProfile && <span className="badge">当前</span>}
               {showEngineBadge && p.engine && (
-                <span className={`badge ${p.engine === "agy" ? "badge-agy" : "badge-claude"}`}>
-                  {p.engine === "agy" ? "agy" : "Claude"}
+                <span className={`badge ${engineMeta(p.engine).badgeClass}`}>
+                  {engineMeta(p.engine).shortName}
                 </span>
               )}
             </div>

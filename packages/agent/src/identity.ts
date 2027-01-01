@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
+import { join } from "node:path";
 import { atomicWriteFileSync } from "./atomic-write";
 import { identityPath, localPath, stateDir } from "./paths";
 import { runHidden } from "./proc";
@@ -9,6 +10,13 @@ export interface Identity {
   deviceId: string; deviceKey: string; accessToken: string; e2eKey: string; fingerprint: string;
 }
 export interface LocalState { port: number; secret: string }
+export interface FingerprintResult {
+  fingerprint: string;
+  /** 指纹是否基于可靠系统标识生成；Windows 下 reg/whoami 偶发失败退化为环境变量时为 false */
+  reliable: boolean;
+  /** 本机任一探针退化时可能产生的候选指纹，用于同机恢复后平滑升级而不重置 deviceId */
+  fallbackFingerprints: string[];
+}
 const hex64 = /^[0-9a-f]{64}$/;
 const deviceIdRe = /^pc-[0-9a-f]{32}$/;
 export function sha256HexSync(v: string): string { return createHash("sha256").update(v, "utf8").digest("hex"); }
@@ -31,25 +39,79 @@ function validField(k: keyof Identity, v: unknown): boolean {
   if (k === "e2eKey") return isB64u32(v);
   return typeof v === "string" && hex64.test(v);
 }
-/** 指纹：Windows 为 sha256("<MachineGuid>|<UserSID>")；Linux/macOS 为 sha256("<machine-id>|<hostname>|<username>") */
-export function computeFingerprint(run: (cmd: string[]) => string = defaultRun, platform: NodeJS.Platform = process.platform): string {
+function runWinTool(
+  run: (cmd: string[]) => string,
+  tool: "reg" | "whoami",
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): string {
+  try {
+    const out = run([tool, ...args]);
+    if (out.trim()) return out;
+  } catch { /* retry with System32 full path */ }
+  if (run === defaultRun) {
+    const sysRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+    const full = join(sysRoot, "System32", `${tool}.exe`);
+    if (existsSync(full)) {
+      try { return run([full, ...args]); } catch { /* fallback */ }
+    }
+  }
+  return "";
+}
+function parseWhoamiSid(out: string): string {
+  const sidMatch = out.match(/\b(S-1-\d+(?:-\d+)+)\b/);
+  if (sidMatch?.[1]) return sidMatch[1];
+  return (out.trim().split(",")[1] ?? "").replace(/"/g, "").trim();
+}
+/** 带可靠度标记的设备指纹采集：防止 Windows 下 reg/whoami 偶发失败导致静默重置身份 */
+export function computeFingerprintDetailed(
+  run: (cmd: string[]) => string = defaultRun,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): FingerprintResult {
   if (platform !== "win32") {
     let mid = "";
     for (const p of ["/etc/machine-id", "/var/lib/dbus/machine-id"]) {
       try { if (existsSync(p)) { mid = readFileSync(p, "utf8").trim(); if (mid) break; } } catch { /* ignore */ }
     }
     const host = hostname() || "unknown";
-    let user = process.env.USER ?? "";
+    let user = env.USER ?? "";
     try { user = userInfo().username || user; } catch { /* ignore */ }
-    return sha256HexSync(`${mid || host}|${host}|${user || "unknown"}`);
+    return {
+      fingerprint: sha256HexSync(`${mid || host}|${host}|${user || "unknown"}`),
+      reliable: host !== "unknown" && Boolean(user),
+      fallbackFingerprints: [],
+    };
   }
-  let guid = "";
-  try { const out = run(["reg", "query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"]); const m = out.match(/MachineGuid\s+REG_\w+\s+(\S+)/); guid = m?.[1] ?? ""; } catch { /* fallback */ }
-  if (!guid) guid = process.env.COMPUTERNAME ?? "unknown";
-  let sid = "";
-  try { const out = run(["whoami", "/user", "/fo", "csv", "/nh"]); sid = (out.trim().split(",")[1] ?? "").replace(/"/g, "").trim(); } catch { /* fallback */ }
-  if (!sid) sid = process.env.USERNAME ?? "unknown";
-  return sha256HexSync(`${guid}|${sid}`);
+  const regOut = runWinTool(run, "reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"], env);
+  const regGuid = regOut.match(/MachineGuid\s+REG_\w+\s+(\S+)/i)?.[1]?.trim() ?? "";
+  const whoamiOut = runWinTool(run, "whoami", ["/user", "/fo", "csv", "/nh"], env);
+  const whoamiSid = parseWhoamiSid(whoamiOut);
+  const envComp = (env.COMPUTERNAME ?? "").trim();
+  const envUser = (env.USERNAME ?? "").trim();
+  const guid = regGuid || envComp || "unknown";
+  const sid = whoamiSid || envUser || "unknown";
+  const fingerprint = sha256HexSync(`${guid}|${sid}`);
+  const reliable = Boolean(regGuid) && Boolean(whoamiSid);
+  const fallbackSet = new Set<string>();
+  if (reliable) {
+    for (const g of [regGuid, envComp, "unknown"]) {
+      if (!g) continue;
+      for (const s of [whoamiSid, envUser, "unknown"]) {
+        if (!s) continue;
+        // 至少保留一个系统标识，或同时具备非空 COMPUTERNAME+USERNAME，避免无意义的 unknown|unknown 误匹配
+        if (g === "unknown" && s === "unknown") continue;
+        if (g === envComp && s === "unknown" || g === "unknown" && s === envUser) continue;
+        const h = sha256HexSync(`${g}|${s}`);
+        if (h !== fingerprint) fallbackSet.add(h);
+      }
+    }
+  }
+  return { fingerprint, reliable, fallbackFingerprints: [...fallbackSet] };
+}
+/** 指纹：Windows 为 sha256("<MachineGuid>|<UserSID>")；Linux/macOS 为 sha256("<machine-id>|<hostname>|<username>") */
+export function computeFingerprint(run: (cmd: string[]) => string = defaultRun, platform: NodeJS.Platform = process.platform): string {
+  return computeFingerprintDetailed(run, platform).fingerprint;
 }
 function defaultRun(cmd: string[]): string {
   return runHidden(cmd).stdout;
@@ -58,20 +120,36 @@ function atomicWrite(file: string, text: string): void {
   atomicWriteFileSync(file, text);
 }
 const FIELDS: (keyof Identity)[] = ["deviceId", "deviceKey", "accessToken", "e2eKey", "fingerprint"];
-export function ensureIdentity(home: string, opts: { fingerprint?: string } = {}): Identity {
+export function ensureIdentity(
+  home: string,
+  opts: { fingerprint?: string; fingerprintProbe?: () => FingerprintResult } = {},
+): Identity {
   const file = identityPath(home);
-  const fp = opts.fingerprint ?? computeFingerprint();
+  const probe: FingerprintResult = opts.fingerprint
+    ? { fingerprint: opts.fingerprint, reliable: true, fallbackFingerprints: [] }
+    : (opts.fingerprintProbe ? opts.fingerprintProbe() : computeFingerprintDetailed());
   let existing: Partial<Record<keyof Identity, unknown>> | null = null;
   if (existsSync(file)) {
     try { existing = JSON.parse(readFileSync(file, "utf8")); } catch { existing = null; }
   }
+  const hasValidExistingFp = Boolean(existing && validField("fingerprint", existing.fingerprint));
   let id: Identity;
-  if (!existing || existing.fingerprint !== fp) {
-    // 文件不存在或指纹不一致：重新生成全部字段
-    id = { deviceId: newField("deviceId"), deviceKey: newField("deviceKey"), accessToken: newField("accessToken"), e2eKey: newField("e2eKey"), fingerprint: fp };
-  } else {
+  if (!existing) {
+    id = { deviceId: newField("deviceId"), deviceKey: newField("deviceKey"), accessToken: newField("accessToken"), e2eKey: newField("e2eKey"), fingerprint: probe.fingerprint };
+  } else if (existing.fingerprint === probe.fingerprint) {
     id = { ...(existing as Identity) };
-    for (const k of FIELDS) if (!validField(k, id[k])) (id as unknown as Record<string, unknown>)[k] = k === "fingerprint" ? fp : newField(k);
+    for (const k of FIELDS) if (!validField(k, id[k])) (id as unknown as Record<string, unknown>)[k] = k === "fingerprint" ? probe.fingerprint : newField(k);
+  } else if (!probe.reliable && hasValidExistingFp) {
+    // 探针退化（如 Windows 偶发 reg/whoami 失败）：保留现有身份与指纹，避免无感重置 deviceId/accessToken
+    id = { ...(existing as Identity) };
+    for (const k of FIELDS) if (!validField(k, id[k])) (id as unknown as Record<string, unknown>)[k] = k === "fingerprint" ? String(existing.fingerprint) : newField(k);
+  } else if (probe.reliable && hasValidExistingFp && probe.fallbackFingerprints.includes(String(existing.fingerprint))) {
+    // 同机从退化指纹恢复到可靠指纹：平滑升级 fingerprint，保留 deviceId/deviceKey/accessToken/e2eKey
+    id = { ...(existing as Identity), fingerprint: probe.fingerprint };
+    for (const k of FIELDS) if (!validField(k, id[k])) (id as unknown as Record<string, unknown>)[k] = k === "fingerprint" ? probe.fingerprint : newField(k);
+  } else {
+    // 可靠指纹确实不一致（如目录复制到另一台机器）：重新生成全部字段
+    id = { deviceId: newField("deviceId"), deviceKey: newField("deviceKey"), accessToken: newField("accessToken"), e2eKey: newField("e2eKey"), fingerprint: probe.fingerprint };
   }
   mkdirSync(stateDir(home), { recursive: true });
   atomicWrite(file, JSON.stringify(id, null, 2));

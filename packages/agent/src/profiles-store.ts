@@ -1,8 +1,9 @@
 /**
- * 多 API 渠道档案管理（兼容 carrox-switch 的三行 .cfg 格式，并支持可选第 4 行 engine = claude | agy）。
+ * 多 API 渠道档案管理（兼容 carrox-switch 的三行 .cfg 格式，并支持可选第 4 行 engine = claude | agy | codex）。
  * 所有 .cfg 仅保存在 VPS 本机 ~/.claudedock/profiles/（0700/0600），绝不向前端暴露明文 Key。
  */
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AgentEngine, ProfileSummary } from "@claudedock/shared";
 import { atomicWriteFileSync } from "./atomic-write";
@@ -70,6 +71,7 @@ function parseEngineTag(raw: string | undefined): AgentEngine | undefined {
   const v = raw.trim().toLowerCase();
   if (v === "claude" || v === "claudecode") return "claude";
   if (v === "agy" || v === "antigravity" || v === "gemini") return "agy";
+  if (v === "codex" || v === "openai") return "codex";
   return undefined;
 }
 
@@ -228,7 +230,7 @@ export function saveStoredProfile(
     `key = ${key}`,
     `model = ${model}`,
   ];
-  if (input.engine === "claude" || input.engine === "agy") {
+  if (input.engine === "claude" || input.engine === "agy" || input.engine === "codex") {
     lines.push(`engine = ${input.engine}`);
   }
   const content = `${lines.join("\n")}\n`;
@@ -260,7 +262,7 @@ export function saveStoredProfile(
       name,
       url,
       model,
-      ...(input.engine === "claude" || input.engine === "agy" ? { engine: input.engine } : {}),
+      ...(input.engine === "claude" || input.engine === "agy" || input.engine === "codex" ? { engine: input.engine } : {}),
       keyHint: maskApiKey(key),
       valid: true,
     },
@@ -392,6 +394,80 @@ export function stripAgyApiKeyEnv(env: Record<string, string>): Record<string, s
   const next: Record<string, string> = { ...env };
   deleteEnvCaseInsensitive(next, ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"]);
   return next;
+}
+
+/** 清洗 OpenAI Responses API 基址：去空白、去尾部 /，未带 /v1 或 /v1beta 时自动补 /v1 */
+export function normalizeOpenAiBaseUrl(rawUrl: string): string {
+  const u = rawUrl.trim().replace(/\/+$/, "");
+  if (!u) return "";
+  if (/\/(v1|v1beta)$/i.test(u)) return u;
+  return `${u}/v1`;
+}
+
+export interface CodexProfileLaunchPlan {
+  configOverrides: string[];
+  envPatch: Record<string, string>;
+  envRemove: string[];
+}
+
+export const CODEX_CUSTOM_PROVIDER_ID = "claudedock_custom";
+export const CODEX_CUSTOM_API_KEY_ENV = "CLAUDEDOCK_CODEX_API_KEY";
+
+/**
+ * 为单个 Codex CLI 会话准备自定义 API 隔离启动参数（纯 -c 覆盖 + 独立 env_key）：
+ * - 使用独立 model_provider = "claudedock_custom"、wire_api = "responses"、requires_openai_auth = false；
+ * - 零修改 ~/.codex/config.toml 与 ~/.codex/auth.json，支持多会话并发混跑不同 API 渠道与官方 OAuth；
+ * - 若指定了 subModel，映射为 review_model 供代码审查子任务使用。
+ */
+export function prepareCodexProfileLaunch(profile: StoredProfile, subModel?: string): CodexProfileLaunchPlan {
+  const baseUrl = normalizeOpenAiBaseUrl(profile.url);
+  const providerInline = `{name=${JSON.stringify(CODEX_CUSTOM_PROVIDER_ID)}, base_url=${JSON.stringify(baseUrl)}, wire_api="responses", env_key=${JSON.stringify(CODEX_CUSTOM_API_KEY_ENV)}, requires_openai_auth=false}`;
+  const configOverrides: string[] = [
+    `model_provider=${JSON.stringify(CODEX_CUSTOM_PROVIDER_ID)}`,
+    `model=${JSON.stringify(profile.model)}`,
+    `model_providers.${CODEX_CUSTOM_PROVIDER_ID}=${providerInline}`,
+  ];
+  const trimmedSub = subModel?.trim();
+  if (trimmedSub) {
+    configOverrides.push(`review_model=${JSON.stringify(trimmedSub)}`);
+  }
+  return {
+    configOverrides,
+    envPatch: {
+      [CODEX_CUSTOM_API_KEY_ENV]: profile.key,
+    },
+    envRemove: ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+  };
+}
+
+/** 清理 Codex ChatGPT OAuth 官方登录模式下的 API Key 覆盖环境变量，确保复用本机 OAuth 登录态 */
+export function stripCodexApiKeyEnv(env: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = { ...env };
+  deleteEnvCaseInsensitive(next, ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", CODEX_CUSTOM_API_KEY_ENV]);
+  return next;
+}
+
+/** 只读检查本机 ~/.codex/auth.json 的登录模式（绝不输出任何密钥/Token 内容） */
+export function inspectCodexAuthMode(opts: { codexHome?: string; userHome?: string } = {}): {
+  mode: "chatgpt" | "apikey" | "missing" | "unknown";
+  path: string;
+} {
+  const codexHome = opts.codexHome?.trim()
+    || process.env.CODEX_HOME?.trim()
+    || join(opts.userHome ?? homedir(), ".codex");
+  const authPath = join(codexHome, "auth.json");
+  if (!existsSync(authPath)) return { mode: "missing", path: authPath };
+  try {
+    const raw = JSON.parse(readFileSync(authPath, "utf8")) as Record<string, unknown>;
+    const authMode = typeof raw.auth_mode === "string" ? raw.auth_mode.trim().toLowerCase() : "";
+    if (authMode === "chatgpt" || authMode === "oauth") return { mode: "chatgpt", path: authPath };
+    if (authMode === "apikey" || authMode === "api_key") return { mode: "apikey", path: authPath };
+    if (raw.tokens && typeof raw.tokens === "object") return { mode: "chatgpt", path: authPath };
+    if (typeof raw.OPENAI_API_KEY === "string" && raw.OPENAI_API_KEY.trim()) return { mode: "apikey", path: authPath };
+    return { mode: "unknown", path: authPath };
+  } catch {
+    return { mode: "unknown", path: authPath };
+  }
 }
 
 /**

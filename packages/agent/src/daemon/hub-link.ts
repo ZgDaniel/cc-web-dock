@@ -1,6 +1,7 @@
 import { decrypt, encrypt, parseBrowserMsg, sha256Hex, type AgentMsg, type BrowserMsg, parseAgentMsg } from "@claudedock/shared";
 import { log } from "../log";
 import { APP_VERSION } from "../main-shared";
+import { chunkBlocksForSend } from "../session/block-store";
 import type { HubState } from "./local-server";
 
 export interface HubLinkOptions {
@@ -142,6 +143,20 @@ export class HubLink {
    */
   sendToBrowser(to: string, msg: AgentMsg): Promise<void> {
     if (!this.ws || this.state !== "connected") return Promise.resolve();
+    if (msg.type === "blocks") {
+      const chunks = chunkBlocksForSend(msg.blocks, msg.reset);
+      if (chunks.length > 1) {
+        const waiters = chunks.map((c) => new Promise<void>((resolve) => {
+          this.highQueue.push({
+            to,
+            msg: { ...msg, reset: c.reset, blocks: c.blocks },
+            resolve,
+          });
+        }));
+        if (!this.flushing) void this.drainQueue();
+        return Promise.all(waiters).then(() => undefined);
+      }
+    }
     const isBulk = msg.type === "file.chunk" || msg.type === "file.chunk.ack";
     return new Promise<void>((resolve) => {
       if (isBulk) this.lowQueue.push({ to, msg, resolve });

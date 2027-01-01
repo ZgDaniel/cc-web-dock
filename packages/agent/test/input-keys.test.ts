@@ -59,3 +59,23 @@ test("P18-S3：只输入不回车（submit=false），不登记为手机提问",
   expect(out.slice(2)).toEqual(["go", "\r"]);
   expect(h.phoneTexts).toEqual(["go"]);
 });
+
+test("终端开启 bracketedPaste 时，单行普通消息自动走括号粘贴防 paste_burst 吞回车，斜杠命令与单字符保持直接写入", async () => {
+  const out: string[] = [];
+  const h = new InputHandler({
+    write: (s) => out.push(s),
+    submitDelayMs: 1,
+    getBracketedPaste: () => true,
+  });
+  await h.handleText("请帮我检查当前目录结构");
+  expect(out.slice(0, 2)).toEqual(["\x1b[200~请帮我检查当前目录结构\x1b[201~", "\r"]);
+
+  await h.handleText("/status");
+  expect(out.slice(2, 4)).toEqual(["/status", "\r"]);
+
+  await h.handleText("y");
+  expect(out.slice(4, 6)).toEqual(["y", "\r"]);
+
+  await h.handleText("/");
+  expect(out.slice(6)).toEqual(["/"]);
+});

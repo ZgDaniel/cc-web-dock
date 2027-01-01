@@ -18,7 +18,7 @@ export class ConfigError extends Error {
 }
 export const LAUNCHERS = ["auto", "wt", "pwsh", "powershell", "tmux", "headless", "test-inline"] as const;
 export type Launcher = (typeof LAUNCHERS)[number];
-export const ENGINES = ["claude", "agy"] as const;
+export const ENGINES = ["claude", "agy", "codex"] as const;
 
 export interface DockConfig {
   hubUrl: string; deviceToken: string; deviceName: string;
@@ -26,6 +26,7 @@ export interface DockConfig {
   defaultEngine: AgentEngine;
   claudePath: string; claudeArgs: string[];
   agyPath: string; agyArgs: string[];
+  codexPath: string; codexArgs: string[];
   env: Record<string, string>; launcher: Launcher;
   e2e: boolean;
   notify: { decision: boolean; done: boolean; error: boolean; doneMinSeconds: number };
@@ -57,6 +58,7 @@ export const DEFAULT_CONFIG: DockConfig = {
   defaultEngine: "claude",
   claudePath: "", claudeArgs: [],
   agyPath: "", agyArgs: [],
+  codexPath: "", codexArgs: [],
   env: {},
   launcher: "auto", e2e: true,
   notify: { decision: true, done: true, error: true, doneMinSeconds: 30 },
@@ -78,6 +80,7 @@ const ConfigSchema = z.object({
   defaultEngine: z.enum(ENGINES).default("claude"),
   claudePath: z.string().default(""), claudeArgs: z.array(z.string()).default([]),
   agyPath: z.string().default(""), agyArgs: z.array(z.string()).default([]),
+  codexPath: z.string().default(""), codexArgs: z.array(z.string()).default([]),
   env: z.record(z.string(), z.string()).default({}),
   launcher: z.enum(LAUNCHERS).default("auto"), e2e: z.boolean().default(true),
   notify: NotifySchema.default({ decision: true, done: true, error: true, doneMinSeconds: 30 }),
@@ -127,6 +130,7 @@ export function parseConfig(raw: unknown): DockConfig {
   }
   cfg.claudeArgs = cfg.claudeArgs.filter((a) => a !== "--dangerously-skip-permissions");
   cfg.agyArgs = cfg.agyArgs.filter((a) => a !== "--dangerously-skip-permissions");
+  cfg.codexArgs = cfg.codexArgs.filter((a) => a !== "--dangerously-bypass-approvals-and-sandbox");
   return cfg;
 }
 /** 只读 config.json（不叠加产品配置）；修改后写回时用它 */

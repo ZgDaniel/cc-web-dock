@@ -37,11 +37,21 @@ export class ScreenModel {
   private curCols: number;
   private curRows: number;
 
-  constructor(cols: number, rows: number, private conpty = process.platform === "win32") {
+  constructor(
+    cols: number,
+    rows: number,
+    private conpty = process.platform === "win32",
+    private onTerminalReply?: (data: string) => void,
+  ) {
     this.curCols = cols;
     this.curRows = rows;
     this.term = new Terminal({ cols, rows, allowProposedApi: true, scrollback: 10000 });
-    this.term.onData((data) => { if (this.reportingMouse) this.mouseData = data; });
+    this.term.onData((data) => {
+      if (this.reportingMouse) this.mouseData = data;
+      else if (this.onTerminalReply) {
+        try { this.onTerminalReply(data); } catch { /* ignore */ }
+      }
+    });
     this.term.onBinary((data) => { if (this.reportingMouse) this.mouseData = Buffer.from(data, "latin1"); });
   }
 

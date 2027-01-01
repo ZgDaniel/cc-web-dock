@@ -13,7 +13,7 @@ export type WorkspaceGroup = z.infer<typeof WorkspaceGroupSchema>;
 export const WorkspaceSessionSchema = z.object({
   sessionId: id,
   cwd: z.string().min(1).max(1024),
-  engine: z.enum(["claude", "agy"]),
+  engine: z.enum(["claude", "agy", "codex"]),
   resumeId: z.string().min(1).max(256).optional(),
   profile: z.string().max(160).optional(),
   subModel: z.string().max(256).optional(),
@@ -37,6 +37,7 @@ export const WorkspaceDataSchema = z.object({
   lastProfile: z.object({
     claude: z.string().max(160).optional(),
     agy: z.string().max(160).optional(),
+    codex: z.string().max(160).optional(),
   }).optional(),
 });
 export type WorkspaceData = z.infer<typeof WorkspaceDataSchema>;

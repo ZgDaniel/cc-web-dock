@@ -1,7 +1,8 @@
 import { basename } from "node:path";
-import type { AgentEngine, BrowserMsg, SessionState, SessionSummary } from "@claudedock/shared";
+import { truncateBytes, type AgentEngine, type BrowserMsg, type SessionState, type SessionSummary } from "@claudedock/shared";
 import { resolveAgy } from "../agy-path";
 import { resolveClaude } from "../claude-path";
+import { resolveCodex } from "../codex-path";
 import { loadConfig, type DockConfig } from "../config";
 import { ensureDaemon } from "../daemon/daemon";
 import { deleteEnvCaseInsensitive } from "../env";
@@ -10,11 +11,12 @@ import { initLog, log } from "../log";
 import { homeDir, runDir } from "../paths";
 import { loadProduct } from "../product";
 import { clearProxyEnv, profileArgs, readProfile, stripModelSettingsArgs, writeSessionSettings } from "../profile";
-import { loadStoredProfile, prepareAgyProfileLaunch, stripAgyApiKeyEnv, writeAgyDefaultSettings, writeClaudeProfileSettings } from "../profiles-store";
+import { inspectCodexAuthMode, loadStoredProfile, prepareAgyProfileLaunch, prepareCodexProfileLaunch, stripAgyApiKeyEnv, stripCodexApiKeyEnv, writeAgyDefaultSettings, writeClaudeProfileSettings } from "../profiles-store";
 import { selfCommand } from "../self-command";
-import { AgyHookAdapter } from "./agy-adapter";
+import { AgyHookAdapter, resolveAgyTranscriptPath } from "./agy-adapter";
 import { AgyDecisionBridge } from "./agy-decisions";
 import { ensureAgyBridgePlugin } from "./agy-plugin";
+import { buildCodexArgs, buildCodexHookConfigArgs, buildCodexMcpConfigArgs } from "./codex-adapter";
 import { ConsoleMirror, initialPtySize, type MirrorStdout } from "./console-mirror";
 import { InputHandler, keySequence } from "./input";
 import { DaemonLink } from "./daemon-link";
@@ -49,7 +51,7 @@ export function parseSessionArgs(flags: Record<string, string | boolean>): Sessi
   const cwd = typeof flags.cwd === "string" ? flags.cwd : "";
   if (!hostId || !cwd) return null;
   const rawEngine = typeof flags.engine === "string" ? flags.engine.trim().toLowerCase() : "";
-  const engine: AgentEngine | undefined = rawEngine === "agy" ? "agy" : rawEngine === "claude" ? "claude" : undefined;
+  const engine: AgentEngine | undefined = rawEngine === "agy" ? "agy" : rawEngine === "claude" ? "claude" : rawEngine === "codex" ? "codex" : undefined;
   const rawResume = typeof flags.resume === "string" ? flags.resume.trim() : "";
   const rawProfile = typeof flags.profile === "string" ? flags.profile.trim() : "";
   const rawSubModel = typeof flags["sub-model"] === "string" ? flags["sub-model"].trim() : "";
@@ -114,6 +116,7 @@ export const NESTED_ENV = [
   "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH",
   "CLAUDE_PID", "CLAUDE_EFFORT",
   "ANTIGRAVITY_CONVERSATION_ID", "AGY_SESSION_ID",
+  "CODEX_THREAD_ID",
 ] as const;
 /** 删除嵌套启动变量（大小写不敏感，兼容 Windows）后合并 config.env */
 export function buildClaudeEnv(base: Record<string, string | undefined>, configEnv: Record<string, string>): Record<string, string> {
@@ -123,9 +126,9 @@ export function buildClaudeEnv(base: Record<string, string | undefined>, configE
   return { ...env, ...configEnv };
 }
 
-/** 信任目录弹窗移动高亮所用方向键：agy 选项顺序为 Yes 在上 / No 在下，与 Claude 相反 */
+/** 信任目录弹窗移动高亮所用方向键：agy 与 codex 选项顺序均为 Trust/Yes 在上、Quit/No 在下，与 Claude 相反 */
 export function trustOptionArrowKey(yes: boolean, engine: AgentEngine): "up" | "down" {
-  return engine === "agy" ? (yes ? "up" : "down") : (yes ? "down" : "up");
+  return engine === "agy" || engine === "codex" ? (yes ? "up" : "down") : (yes ? "down" : "up");
 }
 
 export function sessionTitle(cwd: string, sessionId: string): string {
@@ -169,8 +172,10 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
   initLog("session", home);
   const cfg: DockConfig = loadConfig(home);
   const sessionEngine: AgentEngine = args.engine ?? cfg.defaultEngine ?? "claude";
-  const agentLabel = sessionEngine === "agy" ? "Antigravity (agy)" : "Claude";
-  const agyAdapter = sessionEngine === "agy" ? new AgyHookAdapter({ continueLast: Boolean(args.continueLast || args.resumeId) }) : null;
+  const agentLabel = sessionEngine === "agy" ? "Antigravity (agy)" : sessionEngine === "codex" ? "Codex" : "Claude";
+  const agyAdapter = sessionEngine === "agy"
+    ? new AgyHookAdapter({ continueLast: Boolean(args.continueLast || args.resumeId), ...(args.resumeId ? { initialRootConvId: args.resumeId } : {}) })
+    : null;
   ensureLocal(home);
   void ensureDaemon(home).catch(() => false);
 
@@ -215,7 +220,11 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
   });
   const engine = new BlockEngine({
     cwd: args.cwd, store: blockStore, artifacts, doneMinSeconds: cfg.notify.doneMinSeconds,
-    onBlocks: (blocks) => { linkRef?.sendOut("*", { type: "blocks", v: 1, sessionId: args.hostId, reset: false, blocks }); sendSummaryThrottled(); },
+    onBlocks: (blocks, reset = false) => {
+      linkRef?.sendOut("*", { type: "blocks", v: 1, sessionId: args.hostId, reset, blocks });
+      if (reset) linkRef?.sendSummary(summary());
+      else sendSummaryThrottled();
+    },
     onState: (st) => { linkRef?.sendOut("*", { type: "state", v: 1, sessionId: args.hostId, state: st }); sendSummaryThrottled(); },
     onPush: (kind) => { linkRef?.sendPush(kind); },
     getPhoneTexts: () => [...(inputHandler?.phoneTexts ?? [])],
@@ -250,7 +259,10 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     if (msg.type === "block.full") {
       const full = blockStore.getFull(msg.blockId);
       if (full === undefined) { linkRef?.sendOut(from, { type: "ack", v: 1, reqId: msg.reqId, ok: false, code: "not_found" }); return; }
-      linkRef?.sendOut(from, { type: "block.full.result", v: 1, sessionId: args.hostId, blockId: msg.blockId, content: full, truncated: false });
+      const MAX_FULL_RESULT_BYTES = 512 * 1024;
+      const truncated = Buffer.byteLength(full, "utf8") > MAX_FULL_RESULT_BYTES;
+      const content = truncated ? truncateBytes(full, MAX_FULL_RESULT_BYTES) : full;
+      linkRef?.sendOut(from, { type: "block.full.result", v: 1, sessionId: args.hostId, blockId: msg.blockId, content, truncated });
       linkRef?.sendOut(from, { type: "ack", v: 1, reqId: msg.reqId, ok: true });
       return;
     }
@@ -310,8 +322,18 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
         linkRef?.sendOut(from, { type: "ack", v: 1, reqId: msg.reqId, ok: false, code: "pc_typing" });
         return;
       }
+      const isAgyClearCmd = sessionEngine === "agy"
+        && msg.text.trim().toLowerCase() === "/clear"
+        && (engine.state.phase === "idle" || engine.state.phase === "waiting_input");
       engine.notePhoneText(msg.text);
       void inputHandler.handleText(msg.text).then(() => {
+        if (isAgyClearCmd && agyAdapter) {
+          agyAdapter.noteLocalClear();
+          claudeSessionId = undefined;
+          transcriptPath = undefined;
+          engine.clearConversation({ receivedAt: Date.now(), emitNotice: true, clearTranscript: true });
+          phase = engine.state.phase; since = engine.state.since;
+        }
         linkRef?.sendOut(from, { type: "ack", v: 1, reqId: msg.reqId, ok: true });
       }).catch(() => linkRef?.sendOut(from, { type: "ack", v: 1, reqId: msg.reqId, ok: false, code: "invalid" }));
       return;
@@ -352,10 +374,12 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       onPresence: (browser, state) => { if (state === "leave") terminalRef?.presenceLeave(browser); },
       onConnected: () => {
         link.sendSummary(summary());
-        // 冷会话唤醒时，立即向在线浏览器广播无损回填的历史对话块
+        // 冷会话唤醒时，立即向在线浏览器广播无损回填的历史对话块与产物列表（HubLink 侧按安全帧大小自动分片）
         if (seededResumeBlocks && blockStore.size > 0) {
           seededResumeBlocks = false;
           link.sendOut("*", { type: "blocks", v: 1, sessionId: args.hostId, reset: true, blocks: blockStore.all() });
+          const artList = artifacts.refreshAll();
+          if (artList.length) link.sendArtifacts(artList, true, artList);
         }
       },
       onTestPcInput: (data) => mirror.handlePcInput(data),
@@ -420,9 +444,14 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
           if (engine.state.phase === "starting" && !detectStartupDialog(text)) scheduleScreenReady();
           return;
         }
+        // codex TUI 先绘制 loading 画面，等进入输入框提示（Ask Codex / permissions:）后再切就绪
+        if (sessionEngine === "codex" && !/Ask Codex|permissions:/i.test(text)) {
+          if (engine.state.phase === "starting" && !detectStartupDialog(text)) scheduleScreenReady();
+          return;
+        }
         markReady();
       })();
-    }, sessionEngine === "agy" ? 500 : 800);
+    }, sessionEngine === "agy" || sessionEngine === "codex" ? 500 : 800);
     (screenReadyTimer as unknown as { unref?: () => void }).unref?.();
   };
 
@@ -430,7 +459,9 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     ? (args.profile ? 480_000 : Number(process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) || 0)
     : 0;
   function resolveContextWindow(curModel?: string): number {
+    if (engine.contextWindow && engine.contextWindow > 0) return engine.contextWindow;
     if (sessionEngine === "agy") return 1_000_000;
+    if (sessionEngine === "codex") return 258_400;
     if (claudeContextWindowOverride > 0) return claudeContextWindowOverride;
     const m = (curModel ?? "").toLowerCase();
     if (m.includes("[1m]") || m.includes("gemini")) return 1_000_000;
@@ -473,9 +504,12 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
           const rootConvId = typeof rb.rootConversationId === "string" && rb.rootConversationId ? rb.rootConversationId : convId;
           const isSubagent = Boolean(convId && rootConvId && convId !== rootConvId);
           if (rootConvId) claudeSessionId = rootConvId;
+          const resolvedTp = !isSubagent
+            ? resolveAgyTranscriptPath(typeof rb.transcriptPath === "string" && rb.transcriptPath ? rb.transcriptPath : undefined)
+            : undefined;
           if (!isSubagent) {
             lastAgyHookAt = Date.now();
-            if (typeof rb.transcriptPath === "string" && rb.transcriptPath) transcriptPath = rb.transcriptPath;
+            if (resolvedTp) transcriptPath = resolvedTp;
             if (typeof rb.modelName === "string" && rb.modelName) model = rb.modelName;
           }
           log("info", "session", "agy-hook", { event: rec.event, sessionId: args.hostId, ...(isSubagent ? { subagent: true } : {}) });
@@ -490,6 +524,13 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
               decisions.notifySessionSignal(ev.event, ev.body);
               agyDecisions?.handleSessionSignal(ev.event, ev.body);
             }
+          }
+          if (!isSubagent && translated.length === 0) {
+            engine.syncTranscriptContext({
+              ...(rootConvId ? { sessionId: rootConvId } : {}),
+              ...(resolvedTp ? { transcriptPath: resolvedTp } : {}),
+              ...(typeof rb.modelName === "string" && rb.modelName ? { model: rb.modelName } : {}),
+            });
           }
           if (!isSubagent && rec.event === "PreInvocation" && translated.length === 0 && engine.state.phase === "idle") {
             // 子代理/后台任务唤醒主会话（不重复插用户气泡，但恢复工作态）
@@ -566,6 +607,53 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     env.CLAUDEDOCK_SESSION_ID = args.hostId;
     env.CLAUDEDOCK_HOME = home;
     if (selfCmd.length === 1 && selfCmd[0]) env.CLAUDEDOCK_BIN = selfCmd[0];
+  } else if (sessionEngine === "codex") {
+    const selfCmd = selfCommand();
+    const codex = resolveCodex({ configCodexPath: cfg.codexPath, runVersion: () => undefined });
+    const configOverrides: string[] = [
+      ...buildCodexHookConfigArgs({ selfCmd }),
+      ...buildCodexMcpConfigArgs({ selfCmd }),
+    ];
+    if (args.profile) {
+      const loaded = loadStoredProfile(home, args.profile);
+      if (!loaded.ok) throw new Error(loaded.message);
+      const plan = prepareCodexProfileLaunch(loaded.profile, args.subModel);
+      deleteEnvCaseInsensitive(env, plan.envRemove);
+      Object.assign(env, plan.envPatch);
+      for (const c of plan.configOverrides) configOverrides.push("-c", c);
+      log("info", "session", "codex profile applied", { profile: loaded.profile.name, model: loaded.profile.model });
+    } else {
+      // ChatGPT OAuth 官方登录模式：清理 API Key 环境变量并强制使用内置 openai 提供商（不修改 ~/.codex/auth.json）
+      env = stripCodexApiKeyEnv(env);
+      configOverrides.push("-c", 'model_provider="openai"');
+      const auth = inspectCodexAuthMode();
+      if (auth.mode === "apikey" || auth.mode === "missing") {
+        log("info", "session", "codex oauth auth hint", { authMode: auth.mode });
+        engine.upsertExternal({
+          id: `n-codex-auth-${Date.now()}`,
+          ts: Date.now(),
+          kind: "notice",
+          level: "info",
+          text: auth.mode === "apikey"
+            ? "检测到本机 ~/.codex/auth.json 当前为 API Key 模式；如需使用 ChatGPT OAuth 官方登录，请在终端执行 codex login（远程服务器用 codex login --device-auth），或改选自定义 API 渠道。"
+            : "尚未检测到 Codex 官方登录态；请在终端执行 codex login（远程服务器用 codex login --device-auth），或改选自定义 API 渠道。",
+        });
+      }
+    }
+    if (!env.TERM || env.TERM.toLowerCase() === "dumb") {
+      env.TERM = "xterm-256color";
+    }
+    argv = buildCodexArgs({
+      codexCmd: codex.cmd,
+      continueLast: args.continueLast,
+      ...(args.resumeId ? { resumeId: args.resumeId } : {}),
+      configOverrides,
+      codexArgs: cfg.codexArgs,
+    });
+    env.CLAUDEDOCK_HOOK_URL = hookBase(hooks.port, hookToken);
+    env.CLAUDEDOCK_SESSION_ID = args.hostId;
+    env.CLAUDEDOCK_HOME = home;
+    if (selfCmd.length === 1 && selfCmd[0]) env.CLAUDEDOCK_BIN = selfCmd[0];
   } else {
     const plugin = createSessionPlugin({ sessionId: args.hostId, home, hookBase: hookBase(hooks.port, hookToken) });
     const mcpConfig = createSessionMcpConfig({ sessionId: args.hostId, home });
@@ -604,7 +692,13 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     typeof process.stdout.columns === "number" ? { cols: process.stdout.columns, rows: process.stdout.rows ?? 40 } : null,
   );
   const pty: PtyProcess = spawnPty(argv, { cwd: args.cwd, env, cols: initSize.cols, rows: initSize.rows });
-  const screen = new ScreenModel(initSize.cols, initSize.rows);
+  // 无外层真实 TTY 时（Linux headless 启动模式），由 ScreenModel 自动代答 Codex 等 TUI 发出的 DSR 光标查询
+  const screen = new ScreenModel(
+    initSize.cols,
+    initSize.rows,
+    process.platform === "win32",
+    !process.stdin.isTTY ? (reply) => { try { pty.write(reply); } catch { /* ignore */ } } : undefined,
+  );
   screenRef = screen;
   if (sessionEngine === "agy") {
     agyDecisions = new AgyDecisionBridge({
@@ -614,7 +708,11 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       onStateChange: () => sendSummaryThrottled(),
     });
   }
-  inputHandler = new InputHandler({ write: (s) => pty.write(s), getApplicationCursorKeys: () => screenRef?.applicationCursorKeys ?? false });
+  inputHandler = new InputHandler({
+    write: (s) => pty.write(s),
+    getApplicationCursorKeys: () => screenRef?.applicationCursorKeys ?? false,
+    getBracketedPaste: () => screenRef?.bracketedPaste ?? false,
+  });
   const terminal = new TerminalView({
     sessionId: args.hostId, screen,
     send: (to, msg) => link.sendOut(to, msg),
@@ -661,8 +759,8 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
       try { await screen.flush(); } catch { /* ignore */ }
       const t = screen.visibleText();
       if (!TRUST_PROMPT_RE.test(t)) return; // 对话框已不在
-      const onYes = /[❯>●▸]\s*(?:1\.\s*)?Yes,\s*I\s*trust/i.test(t);
-      const onNo = /[❯>●▸]\s*(?:2\.\s*)?No,\s*exit/i.test(t);
+      const onYes = /[❯›>●▸]\s*(?:1\.\s*)?(?:Yes,\s*I\s*trust|Trust\s+and\s+continue)/i.test(t);
+      const onNo = /[❯›>●▸]\s*(?:2\.\s*)?(?:No,\s*exit|Quit)/i.test(t);
       if ((yes && onYes) || (!yes && onNo)) { pty.write("\r"); return; }
       if (!onYes && !onNo && i > 0) break; // 看不出高亮在哪，不盲按回车
       pty.write(keySequence(trustOptionArrowKey(yes, sessionEngine), screen.applicationCursorKeys));
@@ -711,7 +809,7 @@ export async function startSessionHost(args: SessionArgs & { home?: string }): P
     }
   }, 1000);
   (jsonlPoll as unknown as { unref?: () => void }).unref?.();
-  const titlePrefix = sessionEngine === "agy" ? "AGY" : "Claude";
+  const titlePrefix = sessionEngine === "agy" ? "AGY" : sessionEngine === "codex" ? "Codex" : "Claude";
   try { process.stdout.write(`\x1b]0;${titlePrefix} · ${basename(args.cwd) || args.cwd}\x07`); } catch { /* ignore */ }
   link.connect();
   link.sendClaude(pty.pid);

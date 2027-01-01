@@ -3,6 +3,7 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import type { SessionState } from "@claudedock/shared";
 import type { HubClient } from "../lib/hub-client";
 import { newReqId } from "../lib/hub-client";
+import { engineMeta } from "../lib/engine";
 import { dirShortName, formatTokensCompact, sessionDisplayTopic, stateLine } from "../lib/format";
 import { confirmDialog, promptDialog } from "../lib/dialog";
 import { markSessionSeen, setSessionAlias, useSessionMeta } from "../lib/session-meta";
@@ -143,7 +144,10 @@ export default function SessionView({
     setPreviewFile({ path: p, ...(n ? { name: n } : {}) });
   }, []);
 
-  useEffect(() => { if (atBottom) setSeenCount(items.length); }, [atBottom, items.length]);
+  useEffect(() => {
+    if (atBottom) setSeenCount(items.length);
+    else setSeenCount((prev) => Math.min(prev, items.length));
+  }, [atBottom, items.length]);
   const setStick = (v: boolean) => { stickRef.current = v; setAtBottom(v); };
   const pinBottom = () => { const el = scrollerRef.current; if (el && stickRef.current) el.scrollTop = el.scrollHeight; };
 
@@ -259,7 +263,7 @@ export default function SessionView({
   const displayTopic = meta.aliases[sessionId] ?? sessionDisplayTopic(summary, blocks) ?? wsRec?.topic;
   const headTitle = displayTopic ?? dirShortName(cwd) ?? summary?.title ?? sessionId.slice(0, 8);
   const shortId = sessionId.slice(0, 6);
-  const isAgy = engine === "agy";
+  const eng = engineMeta(engine);
   const activeProfile = summary?.profile ?? wsRec?.profile;
   const transportReady = isTransportReady(state);
   const transportBanner = resolveTransportBanner(state);
@@ -308,9 +312,9 @@ export default function SessionView({
           <div className="chat-header-left">
             <button type="button" className="icon-btn-sm mobile-menu-btn" aria-label="打开会话列表" onClick={onOpenMenu}>☰</button>
             <img
-              src={isAgy ? "/gemini.svg" : "/claude.png"}
-              alt={isAgy ? "Antigravity" : "Claude"}
-              title={isAgy ? "Antigravity (agy)" : "Claude Code"}
+              src={eng.icon}
+              alt={eng.shortName}
+              title={eng.name}
               className={`head-engine-icon${isSleeping ? " muted-icon" : ""}`}
             />
             <div className="chat-title-row">
@@ -445,7 +449,7 @@ export default function SessionView({
             >
               {activeProfile && <span className="head-profile-bolt" aria-hidden="true">⚡</span>}
               <span className="head-profile-name">
-                {activeProfile || (isAgy ? "OAuth 默认" : "系统默认")}
+                {activeProfile || eng.defaultProfilePillLabel}
               </span>
               <span className="head-profile-caret" aria-hidden="true">▾</span>
             </button>
@@ -509,6 +513,7 @@ export default function SessionView({
                 </div>
               ) : (
                 <Virtuoso
+                  key={sessionId}
                   ref={virtuosoRef}
                   className="timeline"
                   data={items}

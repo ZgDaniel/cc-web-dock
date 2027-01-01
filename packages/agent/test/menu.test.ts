@@ -100,7 +100,7 @@ test("P17 menu：逐行读取只注册一次监听器；Ctrl+C 只取消当前�
   expect(await read("> ")).toBeNull();
 });
 
-test("menu [e] 切换默认引擎（claude <-> agy）并持久化到 config.json", async () => {
+test("menu [e] 切换默认引擎（claude -> agy -> codex -> claude）并持久化到 config.json", async () => {
   const home = tmpDir("menu-engine"); dirs.push(home);
   writeFileSync(join(home, "config.json"), JSON.stringify({
     hubUrl: "ws://127.0.0.1:9/agent", deviceToken: "x".repeat(24), deviceName: "menu-pc",
@@ -121,13 +121,24 @@ test("menu [e] 切换默认引擎（claude <-> agy）并持久化到 config.json
   expect(printed.join("\n")).toContain("默认引擎已切换为：Antigravity (agy)");
   expect(loadConfig(home).defaultEngine).toBe("agy");
 
-  // 再切回 claude
+  // agy -> codex
   const inputs2 = ["e", "x"];
   let idx2 = 0;
   await runMenu({
     home,
     isFirstRun: false,
     io: { print: () => undefined, readLine: async () => inputs2[idx2++] ?? null },
+    ensureDaemonFn: async () => true,
+  });
+  expect(loadConfig(home).defaultEngine).toBe("codex");
+
+  // codex -> claude
+  const inputs3 = ["e", "x"];
+  let idx3 = 0;
+  await runMenu({
+    home,
+    isFirstRun: false,
+    io: { print: () => undefined, readLine: async () => inputs3[idx3++] ?? null },
     ensureDaemonFn: async () => true,
   });
   expect(loadConfig(home).defaultEngine).toBe("claude");

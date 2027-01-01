@@ -3,10 +3,11 @@ import type { AgentEngine, ProfileSummary } from "@claudedock/shared";
 import type { HubClient } from "../../lib/hub-client";
 import { newReqId } from "../../lib/hub-client";
 import { confirmDialog } from "../../lib/dialog";
+import { engineMeta } from "../../lib/engine";
 import { shortHost } from "../../lib/format";
 import { useStore } from "../../state/store";
 
-type ProfileFilter = "all" | "claude" | "agy" | "shared";
+type ProfileFilter = "all" | "claude" | "agy" | "codex" | "shared";
 
 interface ProfileDraft {
   prevName?: string;
@@ -21,6 +22,7 @@ interface ProfileDraft {
 function nextEngineCycle(cur?: AgentEngine): AgentEngine | null {
   if (!cur) return "claude";
   if (cur === "claude") return "agy";
+  if (cur === "agy") return "codex";
   return null;
 }
 
@@ -59,13 +61,15 @@ export default function ProfilesTab({
   const profCounts = useMemo(() => {
     let claude = 0;
     let agy = 0;
+    let codex = 0;
     let shared = 0;
     for (const p of state.profiles) {
       if (p.engine === "claude") claude++;
       else if (p.engine === "agy") agy++;
+      else if (p.engine === "codex") codex++;
       else shared++;
     }
-    return { all: state.profiles.length, claude, agy, shared };
+    return { all: state.profiles.length, claude, agy, codex, shared };
   }, [state.profiles]);
 
   const visibleProfiles = useMemo(() => {
@@ -73,6 +77,7 @@ export default function ProfilesTab({
     return state.profiles.filter((p) => {
       if (profFilter === "claude" && p.engine !== "claude") return false;
       if (profFilter === "agy" && p.engine !== "agy") return false;
+      if (profFilter === "codex" && p.engine !== "codex") return false;
       if (profFilter === "shared" && p.engine !== undefined) return false;
       if (!q) return true;
       return (
@@ -90,7 +95,7 @@ export default function ProfilesTab({
       url: "",
       key: "",
       model: "",
-      engine: profFilter === "claude" ? "claude" : profFilter === "agy" ? "agy" : "",
+      engine: profFilter === "claude" ? "claude" : profFilter === "agy" ? "agy" : profFilter === "codex" ? "codex" : "",
     });
   }
 
@@ -196,9 +201,10 @@ export default function ProfilesTab({
           <label className="prof-label">适用引擎</label>
           <div className="seg-row">
             {([
-              { id: "", label: "通用（两边显示）" },
+              { id: "", label: "通用（全部显示）" },
               { id: "claude", label: "仅 Claude Code" },
               { id: "agy", label: "仅 Antigravity (agy)" },
+              { id: "codex", label: "仅 Codex CLI" },
             ] as Array<{ id: "" | AgentEngine; label: string }>).map((opt) => (
               <button
                 key={opt.id || "all"}
@@ -227,7 +233,7 @@ export default function ProfilesTab({
             <label className="prof-label">默认模型（model）</label>
             <input
               className="text-input"
-              placeholder="如 claude-opus-4-6 或 gemini-4-neon"
+              placeholder="如 claude-opus-4-6、gemini-4-neon 或 gpt-5.4"
               value={profDraft.model}
               onChange={(e) => setProfDraft({ ...profDraft, model: e.target.value })}
             />
@@ -267,6 +273,7 @@ export default function ProfilesTab({
             { id: "all", label: `全部 ${profCounts.all}` },
             { id: "claude", label: `Claude ${profCounts.claude}` },
             { id: "agy", label: `agy ${profCounts.agy}` },
+            { id: "codex", label: `Codex ${profCounts.codex}` },
             { id: "shared", label: `通用 ${profCounts.shared}` },
           ] as Array<{ id: ProfileFilter; label: string }>).map((f) => (
             <button
@@ -309,8 +316,8 @@ export default function ProfilesTab({
       ) : (
         <div className="prof-grid">
           {visibleProfiles.map((p) => {
-            const engLabel = p.engine === "agy" ? "仅 agy" : p.engine === "claude" ? "仅 Claude" : "通用";
-            const engClass = p.engine === "agy" ? "badge-agy" : p.engine === "claude" ? "badge-claude" : "badge-shared";
+            const engLabel = p.engine ? `仅 ${engineMeta(p.engine).shortName}` : "通用";
+            const engClass = p.engine ? engineMeta(p.engine).badgeClass : "badge-shared";
             return (
               <div key={p.name} className={p.valid ? "prof-card" : "prof-card invalid"}>
                 <div className="prof-card-top">
@@ -318,7 +325,7 @@ export default function ProfilesTab({
                   <button
                     type="button"
                     className={`badge prof-eng-btn ${engClass}`}
-                    title="点击快速切换适用引擎（通用 → 仅 Claude → 仅 agy）"
+                    title="点击快速切换适用引擎（通用 → 仅 Claude → 仅 agy → 仅 Codex）"
                     disabled={!state.deviceOnline || !p.valid || cyclingName === p.name}
                     onClick={() => void cycleProfileEngine(p)}
                   >

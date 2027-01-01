@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { loadConfig, deriveWebBase, ConfigError, type DockConfig } from "./config";
 import { resolveAgy, AgyNotFoundError } from "./agy-path";
 import { resolveClaude, ClaudeNotFoundError } from "./claude-path";
+import { resolveCodex, CodexNotFoundError } from "./codex-path";
 import { agyBridgePluginDir } from "./session/agy-plugin";
+import { inspectCodexAuthMode } from "./profiles-store";
 import { stateDir } from "./paths";
 import { probeDaemon } from "./daemon/local-server";
 import { spawnPty, ptyBackend } from "./session/pty";
@@ -20,6 +22,7 @@ export interface DoctorResult { exitCode: number; checks: DoctorCheck[]; lines: 
 export interface DoctorDeps {
   resolveClaudeFn?: typeof resolveClaude;
   resolveAgyFn?: typeof resolveAgy;
+  resolveCodexFn?: typeof resolveCodex;
   probeDaemonFn?: (home: string) => Promise<boolean>;
   fetchFn?: typeof fetch;
   ptyCheckFn?: () => Promise<boolean>;
@@ -115,8 +118,10 @@ export async function runDoctor(home: string, deps: DoctorDeps = {}): Promise<Do
 
   const resolveFn = deps.resolveClaudeFn ?? resolveClaude;
   const resolveAgyFn = deps.resolveAgyFn ?? resolveAgy;
+  const resolveCodexFn = deps.resolveCodexFn ?? resolveCodex;
   const defEngine = cfg?.defaultEngine ?? "claude";
   let claudeOk = false;
+  let agyOk = false;
   try {
     const r = resolveFn({ ...(cfg?.claudePath ? { configClaudePath: cfg.claudePath } : {}) });
     claudeOk = true;
@@ -128,12 +133,28 @@ export async function runDoctor(home: string, deps: DoctorDeps = {}): Promise<Do
   }
   try {
     const r = resolveAgyFn({ ...(cfg?.agyPath ? { configAgyPath: cfg.agyPath } : {}) });
+    agyOk = true;
     const pluginReady = existsSync(join(agyBridgePluginDir(), "hooks.json"));
     const extra = `${defEngine === "agy" ? " [默认]" : ""}${pluginReady ? "，桥接插件已就绪" : "（首次启动 agy 会话时自动安装桥接插件）"}`;
     add("Antigravity (agy)", true, `${r.version ? `${r.cmd.join(" ")}（${r.version}）` : r.cmd.join(" ")}${extra}`);
   } catch (e) {
     const msg = e instanceof AgyNotFoundError ? e.message : String(e).slice(0, 160);
     add("Antigravity (agy)", defEngine !== "agy" && claudeOk, msg, defEngine !== "agy" && claudeOk);
+  }
+  try {
+    const r = resolveCodexFn({ ...(cfg?.codexPath ? { configCodexPath: cfg.codexPath } : {}) });
+    const auth = inspectCodexAuthMode();
+    const authNote = auth.mode === "chatgpt"
+      ? "，ChatGPT OAuth 已登录"
+      : auth.mode === "apikey"
+        ? "，本机 auth.json 为 API Key 模式（官方登录请运行 codex login）"
+        : "（官方登录请运行 codex login，或选自定义 API 渠道）";
+    const extra = `${defEngine === "codex" ? " [默认]" : ""}${authNote}`;
+    add("Codex CLI", true, `${r.version ? `${r.cmd.join(" ")}（${r.version}）` : r.cmd.join(" ")}${extra}`);
+  } catch (e) {
+    const msg = e instanceof CodexNotFoundError ? e.message : String(e).slice(0, 160);
+    const anyOtherOk = claudeOk || agyOk;
+    add("Codex CLI", defEngine !== "codex" && anyOtherOk, msg, defEngine !== "codex" && anyOtherOk);
   }
 
   const platform = deps.platform ?? process.platform;

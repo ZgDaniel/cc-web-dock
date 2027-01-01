@@ -19,7 +19,7 @@ function maxBytes(max: number) {
   };
 }
 
-export const AgentEngineSchema = z.enum(["claude", "agy"]);
+export const AgentEngineSchema = z.enum(["claude", "agy", "codex"]);
 export type AgentEngine = z.infer<typeof AgentEngineSchema>;
 
 export const PhaseSchema = z.enum(["starting", "idle", "thinking", "tool", "waiting_decision", "waiting_input", "compacting", "ended"]);

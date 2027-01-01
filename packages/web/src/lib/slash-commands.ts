@@ -14,8 +14,12 @@ export interface SlashCommandItem {
 export const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: "/compact", desc: "压缩当前上下文，释放对话窗口空间" },
   { cmd: "/clear", desc: "清空当前对话上下文，重新开始" },
+  { cmd: "/new", desc: "开启新对话上下文（Codex）", engines: ["codex"] },
   { cmd: "/model", desc: "切换或查看当前模型", interactive: true },
   { cmd: "/plan", desc: "进入规划模式，先出方案再执行" },
+  { cmd: "/review", desc: "对当前改动发起代码审查（Codex）", engines: ["codex"] },
+  { cmd: "/diff", desc: "查看当前 Git 变更差异（Codex）", engines: ["codex"] },
+  { cmd: "/permissions", desc: "查看或调整权限与沙箱策略（Codex）", engines: ["codex"], interactive: true },
   { cmd: "/help", desc: "查看当前引擎可用命令与说明" },
   { cmd: "/goal", desc: "开启持续推进模式，直到目标完成", engines: ["agy"] },
   { cmd: "/boost", desc: "深度思考、规划与严格验证模式", engines: ["agy"] },

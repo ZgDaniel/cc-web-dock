@@ -4,6 +4,7 @@ import { hostname } from "node:os";
 import { APP_VERSION, type AgentEngine, type BrowserMsg } from "@claudedock/shared";
 import { resolveAgy } from "../agy-path";
 import { resolveClaude } from "../claude-path";
+import { resolveCodex } from "../codex-path";
 import { loadConfig, writeAccessUrl, type DockConfig } from "../config";
 import { deleteEnvCaseInsensitive, getEnv } from "../env";
 import { ensureIdentity, ensureLocal, loadIdentity } from "../identity";
@@ -37,6 +38,7 @@ export function detectAvailableEngines(cfg: DockConfig): AgentEngine[] {
   const out: AgentEngine[] = [];
   try { resolveClaude({ configClaudePath: cfg.claudePath, runVersion: () => undefined }); out.push("claude"); } catch { /* not found */ }
   try { resolveAgy({ configAgyPath: cfg.agyPath, runVersion: () => undefined }); out.push("agy"); } catch { /* not found */ }
+  try { resolveCodex({ configCodexPath: cfg.codexPath, runVersion: () => undefined }); out.push("codex"); } catch { /* not found */ }
   return out.length > 0 ? out : [cfg.defaultEngine];
 }
 

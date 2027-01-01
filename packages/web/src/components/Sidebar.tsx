@@ -16,6 +16,7 @@ import {
   useSessionMeta,
 } from "../lib/session-meta";
 import { MAX_RECOMMENDED_ACTIVE, wakeSleepingSession } from "../lib/wake";
+import { engineMeta } from "../lib/engine";
 import { hasUpdateIndicator, useStore } from "../state/store";
 import SwitchProfileModal, { type SwitchProfileTarget } from "./session/SwitchProfileModal";
 
@@ -110,11 +111,13 @@ export default function Sidebar({
   const counts = useMemo(() => {
     let agy = 0;
     let claude = 0;
+    let codex = 0;
     for (const item of allItems) {
       if (item.engine === "agy") agy++;
+      else if (item.engine === "codex") codex++;
       else claude++;
     }
-    return { all: allItems.length, agy, claude };
+    return { all: allItems.length, agy, claude, codex };
   }, [allItems]);
 
   const filtered = useMemo(() => {
@@ -238,7 +241,7 @@ export default function Sidebar({
       ? (sessionDisplayTopic(item.live, blocks) ?? `新会话 · ${dirShortName(item.cwd) || item.live.title}`)
       : (item.ws.topic ?? `${dirShortName(item.cwd) || item.cwd} · ${sid.slice(0, 6)}`);
     const title = meta.aliases[sid] ?? defaultTitle;
-    const isAgy = item.engine === "agy";
+    const eng = engineMeta(item.engine);
     const menuOpen = menuSessionId === sid;
     const isWaking = wakingId === sid;
 
@@ -258,8 +261,8 @@ export default function Sidebar({
       >
         <div className="session-item-avatar-wrap">
           <img
-            src={isAgy ? "/gemini.svg" : "/claude.png"}
-            alt={isAgy ? "agy" : "Claude"}
+            src={eng.icon}
+            alt={eng.shortName}
             className="session-item-avatar"
           />
           {isRunning && <span className="session-running-dot" title="运行中" />}
@@ -453,6 +456,18 @@ export default function Sidebar({
           >
             <img src="/claude.png" alt="" className="filter-engine-icon" />
             <span>{counts.claude}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === "codex"}
+            title="仅显示 Codex CLI 会话"
+            aria-label={`Codex CLI (${counts.codex})`}
+            className={filter === "codex" ? "filter-pill active" : "filter-pill"}
+            onClick={() => setFilter("codex")}
+          >
+            <img src="/codex.svg" alt="" className="filter-engine-icon" />
+            <span>{counts.codex}</span>
           </button>
         </div>
 

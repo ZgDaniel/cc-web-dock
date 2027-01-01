@@ -305,6 +305,12 @@ html[data-theme="dark"] .badge-agy { color: #93c5fd; }
   border-color: color-mix(in srgb, #c0553a 30%, transparent);
 }
 html[data-theme="dark"] .badge-claude { color: #fca5a5; }
+.badge-codex {
+  background: color-mix(in srgb, #10a37f 14%, transparent);
+  color: #0d8c6d;
+  border-color: color-mix(in srgb, #10a37f 32%, transparent);
+}
+html[data-theme="dark"] .badge-codex { color: #6ee7b7; }
 .badge-decision {
   background: var(--danger);
   color: #ffffff;
@@ -1527,7 +1533,7 @@ html[data-theme="dark"] .conn-banner { color: #fbbf24; }
   background: var(--bg-secondary);
 }
 
-.engine-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.engine-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .engine-card {
   display: flex;
   align-items: center;

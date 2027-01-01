@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import type { AgentEngine } from "@claudedock/shared";
 
 export interface ResumeCheckOptions {
@@ -21,6 +22,50 @@ function isSafeResumeId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{4,128}$/.test(id);
 }
 
+/** 查找 Codex rollout JSONL：优先查询 ~/.codex/state_5.sqlite 的 threads 索引，兜底扫描 sessions/YYYY/MM/DD */
+function findCodexRolloutPath(baseHome: string, resumeId: string): string | null {
+  const codexHome = process.env.CODEX_HOME?.trim() || join(baseHome, ".codex");
+  const stateDb = join(codexHome, "state_5.sqlite");
+  if (existsSync(stateDb)) {
+    let db: Database | null = null;
+    try {
+      db = new Database(stateDb, { readonly: true });
+      const row = db.query("SELECT rollout_path FROM threads WHERE id = ? LIMIT 1").get(resumeId) as { rollout_path?: unknown } | null;
+      if (row && typeof row.rollout_path === "string" && row.rollout_path && existsSync(row.rollout_path)) {
+        return row.rollout_path;
+      }
+    } catch { /* fallback to directory scan */ } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  }
+
+  const sessionsDir = join(codexHome, "sessions");
+  if (!existsSync(sessionsDir)) return null;
+  const suffix = `-${resumeId}.jsonl`;
+  const exact = `${resumeId}.jsonl`;
+  const stack: string[] = [sessionsDir];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    // 倒序遍历优先命中最近日期目录
+    entries.sort((a, b) => b.name.localeCompare(a.name));
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && (entry.name.endsWith(suffix) || entry.name === exact)) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
 /** 定位指定会话在磁盘上的 transcript 日志文件路径（供唤醒时无损回填历史） */
 export function findSessionTranscript(
   engine: AgentEngine,
@@ -38,6 +83,10 @@ export function findSessionTranscript(
     const compactPath = join(logsDir, "transcript.jsonl");
     if (existsSync(compactPath)) return compactPath;
     return null;
+  }
+
+  if (engine === "codex") {
+    return findCodexRolloutPath(baseHome, resumeId);
   }
 
   // claude: ~/.claude/projects/<encoded-cwd>/<resumeId>.jsonl，兜底扫描其他项目目录以防路径别名/软链接差异
@@ -80,6 +129,21 @@ export function checkResumeAvailable(
     }
     const transcriptPath = findSessionTranscript("agy", resumeId, cwd, opts) ?? undefined;
     return { ok: true, ...(transcriptPath ? { transcriptPath } : {}) };
+  }
+
+  if (engine === "codex") {
+    const transcriptPath = findSessionTranscript("codex", resumeId, cwd, opts);
+    if (!transcriptPath) {
+      return { ok: false, reason: "该 Codex 会话记录已过期被清理或不存在" };
+    }
+    try {
+      if (statSync(transcriptPath).size === 0) {
+        return { ok: false, reason: "该 Codex 会话记录为空" };
+      }
+    } catch {
+      return { ok: false, reason: "无法读取该 Codex 会话记录" };
+    }
+    return { ok: true, transcriptPath };
   }
 
   const transcriptPath = findSessionTranscript("claude", resumeId, cwd, opts);

@@ -31,15 +31,32 @@ export class JsonlReader {
   sessionSummary: string | undefined;
   /** 最近一步读取到的上下文已用 token 数（input + cache_read + cache_creation） */
   lastContextTokens: number | undefined;
+  /** 最近一步读取到的模型上下文窗口上限（如 Codex rollout 中的 model_context_window） */
+  lastContextWindow: number | undefined;
   /** 最近一步读取到的模型名 */
   lastModel: string | undefined;
   private emittedThinking = new Set<string>();
   private emitted = new Map<string, string>();
   private commandCount = 0;
   private agyFallbackSeq = 0;
+  private codexMsgSeq = 0;
+  private codexReasonSeq = 0;
+  private lastCodexAssistantText = "";
   constructor(path: string) { this.path = path; }
   get currentOffset(): number { return this.offset; }
-  reset(): void { this.offset = 0; this.partial = Buffer.alloc(0); this.emitted.clear(); this.agyFallbackSeq = 0; }
+  reset(): void {
+    this.offset = 0; this.partial = Buffer.alloc(0); this.emitted.clear();
+    this.agyFallbackSeq = 0; this.codexMsgSeq = 0; this.codexReasonSeq = 0; this.lastCodexAssistantText = "";
+  }
+  /** 同对话从 compact transcript.jsonl 升级到 transcript_full.jsonl 时继承已去重状态，避免重复回放历史块 */
+  carryOverFrom(prev: JsonlReader): void {
+    for (const k of prev.emittedThinking) this.emittedThinking.add(k);
+    for (const [k, v] of prev.emitted) this.emitted.set(k, v);
+    if (!this.sessionSummary && prev.sessionSummary) this.sessionSummary = prev.sessionSummary;
+    if (this.lastContextTokens === undefined && prev.lastContextTokens !== undefined) this.lastContextTokens = prev.lastContextTokens;
+    if (this.lastContextWindow === undefined && prev.lastContextWindow !== undefined) this.lastContextWindow = prev.lastContextWindow;
+    if (!this.lastModel && prev.lastModel) this.lastModel = prev.lastModel;
+  }
 
   readNew(): JsonlReadResult {
     const out: JsonlReadResult = { assistantTexts: [], commands: [], thinking: [], order: [] };
@@ -160,6 +177,79 @@ export class JsonlReader {
             out.assistantTexts.push({ messageId: mid, text });
           }
         }
+      } else if (obj.type === "turn_context" && isRec(obj.payload)) {
+        // Codex CLI rollout turn_context
+        const p = obj.payload;
+        if (typeof p.model === "string" && p.model.trim()) this.lastModel = p.model.trim();
+        if (typeof p.model_context_window === "number" && p.model_context_window > 0) {
+          this.lastContextWindow = p.model_context_window;
+        }
+      } else if (obj.type === "event_msg" && isRec(obj.payload)) {
+        // Codex CLI rollout event_msg
+        const p = obj.payload;
+        const pType = typeof p.type === "string" ? p.type : "";
+        if (pType === "task_started") {
+          if (typeof p.model_context_window === "number" && p.model_context_window > 0) {
+            this.lastContextWindow = p.model_context_window;
+          }
+        } else if (pType === "token_count" && isRec(p.info)) {
+          const info = p.info;
+          if (typeof info.model_context_window === "number" && info.model_context_window > 0) {
+            this.lastContextWindow = info.model_context_window;
+          }
+          const lastUsage = isRec(info.last_token_usage) ? info.last_token_usage : (isRec(info.total_token_usage) ? info.total_token_usage : null);
+          if (lastUsage && typeof lastUsage.input_tokens === "number" && lastUsage.input_tokens > 0) {
+            this.lastContextTokens = lastUsage.input_tokens;
+          }
+        } else if (pType === "agent_reasoning" && typeof p.text === "string" && p.text.trim()) {
+          const text = p.text.trim();
+          const mid = `codex-reason-${++this.codexReasonSeq}`;
+          const key = `${mid}:thinking`;
+          if (!this.emittedThinking.has(key)) {
+            this.emittedThinking.add(key);
+            out.order.push({ kind: "thinking", index: out.thinking.length });
+            out.thinking.push({ key, messageId: mid, text });
+          }
+        } else if (pType === "agent_message" && typeof p.message === "string" && p.message.trim()) {
+          const text = p.message;
+          const mid = `codex-msg-${++this.codexMsgSeq}`;
+          this.lastCodexAssistantText = text.trim();
+          this.emitted.set(mid, text);
+          out.order.push({ kind: "text", index: out.assistantTexts.length });
+          out.assistantTexts.push({ messageId: mid, text });
+        } else if (pType === "item_completed" && isRec(p.item)) {
+          const item = p.item;
+          const itemType = typeof item.type === "string" ? item.type : "";
+          const itemId = typeof item.id === "string" && item.id ? item.id : "";
+          if (itemType === "AgentMessage" && Array.isArray(item.content)) {
+            const parts: string[] = [];
+            for (const c of item.content) {
+              if (isRec(c) && typeof c.text === "string") parts.push(c.text);
+            }
+            const text = parts.join("");
+            if (text.trim() && text.trim() !== this.lastCodexAssistantText) {
+              const mid = itemId ? `codex-item-${itemId}` : `codex-msg-${++this.codexMsgSeq}`;
+              if (!this.emitted.has(mid)) {
+                this.lastCodexAssistantText = text.trim();
+                this.emitted.set(mid, text);
+                out.order.push({ kind: "text", index: out.assistantTexts.length });
+                out.assistantTexts.push({ messageId: mid, text });
+              }
+            }
+          } else if (itemType === "Reasoning") {
+            const sumList = Array.isArray(item.summary_text) ? item.summary_text : (Array.isArray(item.raw_content) ? item.raw_content : []);
+            const text = sumList.filter((x): x is string => typeof x === "string").join("\n").trim();
+            if (text) {
+              const mid = itemId ? `codex-item-${itemId}` : `codex-reason-${++this.codexReasonSeq}`;
+              const key = `${mid}:thinking`;
+              if (!this.emittedThinking.has(key)) {
+                this.emittedThinking.add(key);
+                out.order.push({ kind: "thinking", index: out.thinking.length });
+                out.thinking.push({ key, messageId: mid, text });
+              }
+            }
+          }
+        }
       } else if (obj.type === "user") {
         const msg = isRec(obj.message) ? obj.message : null;
         let contentStr = "";
@@ -238,6 +328,52 @@ export class JsonlReader {
         const s = extractAgyUserText(rawContent);
         if (!s) continue;
         items.push({ kind: "user", text: s });
+      } else if (obj.type === "turn_context" && isRec(obj.payload)) {
+        const p = obj.payload;
+        if (typeof p.model === "string" && p.model.trim()) this.lastModel = p.model.trim();
+        if (typeof p.model_context_window === "number" && p.model_context_window > 0) {
+          this.lastContextWindow = p.model_context_window;
+        }
+      } else if (obj.type === "event_msg" && isRec(obj.payload)) {
+        const p = obj.payload;
+        const pType = typeof p.type === "string" ? p.type : "";
+        if (pType === "task_started" && typeof p.model_context_window === "number" && p.model_context_window > 0) {
+          this.lastContextWindow = p.model_context_window;
+        } else if (pType === "token_count" && isRec(p.info)) {
+          const info = p.info;
+          if (typeof info.model_context_window === "number" && info.model_context_window > 0) {
+            this.lastContextWindow = info.model_context_window;
+          }
+          const lastUsage = isRec(info.last_token_usage) ? info.last_token_usage : (isRec(info.total_token_usage) ? info.total_token_usage : null);
+          if (lastUsage && typeof lastUsage.input_tokens === "number" && lastUsage.input_tokens > 0) {
+            this.lastContextTokens = lastUsage.input_tokens;
+          }
+        } else if (pType === "user_message" && typeof p.message === "string" && p.message.trim()) {
+          items.push({ kind: "user", text: p.message.trim() });
+        } else if (pType === "agent_message" && typeof p.message === "string" && p.message.trim()) {
+          const mid = `codex-hist-${items.length}`;
+          items.push({ kind: "assistant", text: p.message.trim(), messageId: mid });
+        } else if (pType === "item_completed" && isRec(p.item)) {
+          const item = p.item;
+          const itemType = typeof item.type === "string" ? item.type : "";
+          const content = Array.isArray(item.content) ? item.content : [];
+          const txt = content.filter((c): c is Record<string, unknown> => isRec(c) && typeof c.text === "string").map((c) => String(c.text)).join("").trim();
+          if (txt && itemType === "UserMessage") {
+            const prev = items[items.length - 1];
+            if (!prev || prev.kind !== "user" || prev.text !== txt) {
+              items.push({ kind: "user", text: txt });
+            }
+          } else if (txt && itemType === "AgentMessage") {
+            const prev = items[items.length - 1];
+            if (!prev || prev.kind !== "assistant" || prev.text !== txt) {
+              const itemId = typeof item.id === "string" && item.id ? `codex-item-${item.id}` : `codex-hist-${items.length}`;
+              if (!seenMsg.has(itemId)) {
+                seenMsg.add(itemId);
+                items.push({ kind: "assistant", text: txt, messageId: itemId });
+              }
+            }
+          }
+        }
       } else if (obj.type === "user") {
         const msg = isRec(obj.message) ? obj.message : null;
         let s = "";

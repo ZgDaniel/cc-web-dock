@@ -31,10 +31,10 @@ export function helpText(): string {
     "  menu         交互菜单（终端无参运行默认进入）",
     "  launch       产品启动界面（产品模式的 start.bat 调用；通用包等同 menu）",
     "  workdir      常用工作目录管理（list | add <path> [--create] | remove <path|index>）",
-    "  hub          远程 Hub 与设备配置（status | set --url ... --token ... --name ... --launcher ... --engine claude|agy）",
+    "  hub          远程 Hub 与设备配置（status | set --url ... --token ... --name ... --launcher ... --engine claude|agy|codex）",
     "  channel      飞书 / Telegram 通道管理（status | set-feishu | set-telegram | disable | bind-code | unbind）",
     "  pair         显示/轮换配对链接（pair [--qr] [--rotate]）",
-    "  open         打开会话（open --cwd <dir> [--engine claude|agy] [--continue]）",
+    "  open         打开会话（open --cwd <dir> [--engine claude|agy|codex] [--continue]）",
     "  sessions     查看当前活动会话列表（sessions [--json]）",
     "  daemon       常驻守护进程（daemon | daemon stop | daemon restart）",
     "  autostart    开机自启管理（autostart on|off|status）",
@@ -92,12 +92,8 @@ async function hookForward(flags: Record<string, string | boolean>): Promise<num
   }
   const input = await new Response(Bun.stdin.stream()).text();
   if (!url) {
-    if (engine === "agy") {
-      // 未处于 claudedock 会话门控下：PreToolUse 返回 ask 遵循 CLI 自身策略，其余返回空对象，对日常 agy 零干扰
-      process.stdout.write(event === "PreToolUse" ? '{"decision":"ask"}' : "{}");
-    } else {
-      process.stdout.write("{}");
-    }
+    // 未处于 claudedock 会话门控下：所有事件统一输出空对象透传，交由 CLI 自身权限策略处理，对日常使用零干扰
+    process.stdout.write("{}");
     return 0;
   }
   try {
@@ -118,6 +114,9 @@ async function hookForward(flags: Record<string, string | boolean>): Promise<num
     if (engine === "agy") {
       const { agyHookStdoutResponse } = await import("./session/agy-adapter");
       process.stdout.write(agyHookStdoutResponse(event, text));
+    } else if (engine === "codex") {
+      const { codexHookStdoutResponse } = await import("./session/codex-adapter");
+      process.stdout.write(codexHookStdoutResponse(event, text));
     } else {
       process.stdout.write(text);
     }
@@ -125,6 +124,9 @@ async function hookForward(flags: Record<string, string | boolean>): Promise<num
     if (engine === "agy") {
       const { agyHookStdoutResponse } = await import("./session/agy-adapter");
       process.stdout.write(agyHookStdoutResponse(event, "{}"));
+    } else if (engine === "codex") {
+      const { codexHookStdoutResponse } = await import("./session/codex-adapter");
+      process.stdout.write(codexHookStdoutResponse(event, "{}"));
     } else {
       process.stdout.write("{}");
     }
@@ -165,10 +167,10 @@ async function cmdPair(flags: Record<string, string | boolean>): Promise<number>
 async function cmdOpen(flags: Record<string, string | boolean>): Promise<number> {
   const home = homeDir();
   const cwd = typeof flags.cwd === "string" ? flags.cwd : "";
-  if (!cwd) { console.error("Usage: claudedock open --cwd <dir> [--engine claude|agy] [--continue]"); return 2; }
+  if (!cwd) { console.error("Usage: claudedock open --cwd <dir> [--engine claude|agy|codex] [--continue]"); return 2; }
   const rawEngine = typeof flags.engine === "string" ? flags.engine.trim().toLowerCase() : "";
-  if (rawEngine && rawEngine !== "claude" && rawEngine !== "agy") {
-    console.error("--engine 仅接受 claude 或 agy");
+  if (rawEngine && rawEngine !== "claude" && rawEngine !== "agy" && rawEngine !== "codex") {
+    console.error("--engine 仅接受 claude、agy 或 codex");
     return 2;
   }
   const { ensureDaemon } = await import("./daemon/daemon");

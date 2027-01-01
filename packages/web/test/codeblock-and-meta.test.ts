@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Block } from "@claudedock/shared";
-import { AssistantBlock, AssistantTurnBlock, CodeBlock, MARKDOWN_COMPONENTS, REMARK_PLUGINS, UserBlock } from "../src/components/chat/blocks";
+import { AssistantBlock, AssistantTurnBlock, CodeBlock, MARKDOWN_COMPONENTS, matchMentionedArtifacts, REMARK_PLUGINS, UserBlock } from "../src/components/chat/blocks";
 import { cleanTopic, dirShortName, formatTokensCompact, shortHost, stateLine } from "../src/lib/format";
 import type { HubClient } from "../src/lib/hub-client";
 import { createGroup, togglePinDir } from "../src/lib/session-meta";
@@ -51,6 +51,42 @@ describe("CodeBlock 与 Markdown 稳定性回归", () => {
     expect(html).toContain(">换行<");
     expect(html).toContain(">复制<");
     expect(html).toContain('class="md-table-wrap"');
+  });
+
+  test("matchMentionedArtifacts 兼容相对路径链接、文件名与 URL 百分号编码", () => {
+    const items = [
+      {
+        path: "/repo/00_论文构想/01_立论与提纲.md",
+        name: "01_立论与提纲.md",
+        dir: "/repo/00_论文构想",
+        dirLabel: "./00_论文构想",
+        ext: ".md",
+        size: 100,
+        mtime: 1000,
+        action: "created" as const,
+        scope: "cwd" as const,
+        sessionId: "s1",
+        sessionTitle: "repo · s1",
+        exists: true,
+      },
+      {
+        path: "/repo/draft/带空格 稿件.md",
+        name: "带空格 稿件.md",
+        dir: "/repo/draft",
+        dirLabel: "./draft",
+        ext: ".md",
+        size: 200,
+        mtime: 2000,
+        action: "mentioned" as const,
+        scope: "cwd" as const,
+        sessionId: "s1",
+        sessionTitle: "repo · s1",
+        exists: true,
+      },
+    ];
+    const md = "见 [立论](00_论文构想/01_立论与提纲.md#L5) 与 [草稿](draft/%E5%B8%A6%E7%A9%BA%E6%A0%BC%20%E7%A8%BF%E4%BB%B6.md)。";
+    const matched = matchMentionedArtifacts(md, items);
+    expect(matched.map((m) => m.name)).toEqual(["01_立论与提纲.md", "带空格 稿件.md"]);
   });
 });
 

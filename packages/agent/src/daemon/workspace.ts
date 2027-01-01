@@ -125,8 +125,9 @@ export class WorkspaceStore {
     if (this.deletingIds.has(s.sessionId)) return;
     const prev = this.data.sessions[s.sessionId];
     const engine: AgentEngine = s.engine ?? prev?.engine ?? "claude";
+    const resumeChanged = Boolean(prev?.resumeId && s.claudeSessionId && prev.resumeId !== s.claudeSessionId);
     const resumeId = s.claudeSessionId || prev?.resumeId;
-    const topic = s.topic || prev?.topic;
+    const topic = s.topic || (resumeChanged ? undefined : prev?.topic);
     const profile = s.profile ?? prev?.profile;
     // 判定有过对话：存在主题、或已产生对话块、或此前已有对话（如从冷会话唤醒）
     const hasDialogue = Boolean(prev?.hasDialogue || s.topic || s.lastSeq > 0);

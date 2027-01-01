@@ -135,6 +135,40 @@ function diffFor(name: string, input: Record<string, unknown>, cwd?: string): To
       const a = str(input.Content) ?? str(input.CodeContent) ?? str(input.content) ?? "";
       return [{ path: relPath(p, cwd), before: "", after: truncateBytes(a, 20480) }];
     }
+    // Codex CLI apply_patch 工具（*** Update File: / *** Add File: / *** Delete File:）
+    if (name === "apply_patch") {
+      const patchText = str(input.input) ?? str(input.patch) ?? "";
+      if (patchText) {
+        const diffs: Array<{ path: string; before: string; after: string }> = [];
+        let curPath = "";
+        let beforeLines: string[] = [];
+        let afterLines: string[] = [];
+        const flush = () => {
+          if (!curPath) return;
+          diffs.push({
+            path: relPath(curPath, cwd),
+            before: truncateBytes(beforeLines.join("\n"), 20480),
+            after: truncateBytes(afterLines.join("\n"), 20480),
+          });
+        };
+        for (const line of patchText.split(/\r?\n/)) {
+          const m = line.match(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/);
+          if (m) {
+            flush();
+            curPath = m[1]!.trim();
+            beforeLines = [];
+            afterLines = [];
+            continue;
+          }
+          if (!curPath || line.startsWith("*** ")) continue;
+          if (line.startsWith("@@")) continue;
+          if (line.startsWith("-")) beforeLines.push(line.slice(1));
+          else if (line.startsWith("+")) afterLines.push(line.slice(1));
+        }
+        flush();
+        if (diffs.length > 0) return diffs;
+      }
+    }
   } catch { return undefined; }
   return undefined;
 }
@@ -156,7 +190,7 @@ export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): T
   let title = name;
   let mcpServer: string | undefined;
   try {
-    if (name === "AskUserQuestion" || name === "ask_question") {
+    if (name === "AskUserQuestion" || name === "ask_question" || name === "request_user_input") {
       // P18-S5：提问与计划工具用易懂的标题（参数已在选择卡片中展示）
       const qs = Array.isArray(input.questions) ? input.questions : [];
       const first = isRec(qs[0])
@@ -165,10 +199,15 @@ export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): T
       title = first ? `提问：${truncateChars(first, 60)}${qs.length > 1 ? `（共 ${qs.length} 题）` : ""}` : "提问";
     } else if (name === "ExitPlanMode") {
       title = "提交计划，等待批准";
-    } else if (name === "Bash" || name === "PowerShell" || name === "run_command") {
+    } else if (name === "Bash" || name === "PowerShell" || name === "run_command" || name === "exec_command" || name === "shell_command" || name === "shell" || name === "write_stdin") {
       category = "shell";
-      const cmdText = str(input.command) ?? str(input.CommandLine) ?? str(input.Command) ?? str(input.cmd) ?? str(input.toolSummary) ?? "";
+      const cmdText = str(input.command) ?? str(input.CommandLine) ?? str(input.Command) ?? str(input.cmd) ?? str(input.chars) ?? str(input.toolSummary) ?? "";
       title = truncateChars(cmdText.split(/\r?\n/)[0] ?? "", 120) || name;
+    } else if (name === "apply_patch") {
+      category = "file";
+      const patchText = str(input.input) ?? str(input.patch) ?? "";
+      const m = patchText.match(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/m);
+      title = m?.[1]?.trim() ? relPath(m[1].trim(), cwd) : "apply_patch";
     } else if (["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "read_file", "write_file", "edit_file", "view_file", "write_to_file", "replace_file_content", "multi_replace_file_content"].includes(name)) {
       category = "file";
       const p = str(input.file_path) ?? str(input.path) ?? str(input.Path) ?? str(input.TargetFile) ?? str(input.AbsolutePath) ?? "";
@@ -178,13 +217,13 @@ export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): T
       const pat = str(input.pattern) ?? str(input.Query) ?? str(input.Pattern) ?? "";
       const p = str(input.path) ?? str(input.SearchPath) ?? str(input.SearchDirectory) ?? str(input.DirectoryPath);
       title = p ? (pat ? `${pat} ${relPath(p, cwd)}` : relPath(p, cwd)) : (pat || name);
-    } else if (name === "WebSearch" || name === "search_web") { category = "web"; title = str(input.query) ?? name; }
+    } else if (name === "WebSearch" || name === "search_web" || name === "web_search") { category = "web"; title = str(input.query) ?? name; }
     else if (name === "WebFetch" || name === "read_url_content") { category = "web"; title = str(input.url) ?? str(input.Url) ?? name; }
-    else if (name === "Task" || name === "Agent" || name === "invoke_subagent" || name === "manage_subagents" || name === "swarm") {
+    else if (name === "Task" || name === "Agent" || name === "invoke_subagent" || name === "manage_subagents" || name === "swarm" || name === "spawn_agent" || name === "send_input" || name === "wait" || name === "close_agent") {
       category = "agent";
-      title = str(input.description) ?? str(input.Role) ?? str(input.subagent_type) ?? str(input.TypeName) ?? name;
+      title = str(input.description) ?? str(input.Role) ?? str(input.subagent_type) ?? str(input.TypeName) ?? str(input.agent_type) ?? name;
     }
-    else if (name === "TodoWrite" || name === "update_steps" || (name.startsWith("Task") && name !== "Task")) { category = "task"; title = "任务清单"; }
+    else if (name === "TodoWrite" || name === "update_steps" || name === "update_plan" || (name.startsWith("Task") && name !== "Task")) { category = "task"; title = "任务清单"; }
     else if (isSendFileToolName(name)) {
       category = "file";
       const paths = Array.isArray(input.paths)
@@ -213,4 +252,4 @@ export function formatTool(nameRaw: unknown, inputRaw: unknown, cwd?: string): T
   const diff = diffFor(name, input, cwd);
   return { category, title, ...(mcpServer ? { mcpServer } : {}), inputPreview, ...(diff ? { diff } : {}) };
 }
-export function isTaskTool(name: string): boolean { return name === "TodoWrite" || name === "update_steps" || (name.startsWith("Task") && name !== "Task"); }
+export function isTaskTool(name: string): boolean { return name === "TodoWrite" || name === "update_steps" || name === "update_plan" || (name.startsWith("Task") && name !== "Task"); }

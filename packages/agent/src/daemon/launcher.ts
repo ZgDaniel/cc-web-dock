@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AgentEngine } from "@claudedock/shared";
 import { AGY_INSTALL_HINT, AgyNotFoundError, resolveAgy } from "../agy-path";
 import { CLAUDE_INSTALL_HINT, ClaudeNotFoundError, resolveClaude } from "../claude-path";
+import { CODEX_INSTALL_HINT, CodexNotFoundError, resolveCodex } from "../codex-path";
 import { getEnv } from "../env";
 import { log } from "../log";
 import { runHidden } from "../proc";
@@ -80,7 +81,7 @@ export function windowTitle(cwd: string, custom = "", engine: AgentEngine = "cla
   const fixed = custom.replace(/[;"]/g, "").trim();
   if (fixed) return fixed;
   const base = cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
-  const prefix = engine === "agy" ? "AGY" : "Claude";
+  const prefix = engine === "agy" ? "AGY" : engine === "codex" ? "Codex" : "Claude";
   return `${prefix} · ${base.replace(/[;"]/g, "") || "session"}`;
 }
 
@@ -216,6 +217,8 @@ export interface LauncherOptions {
   checkClaude?: (config: DockConfig) => string | null;
   /** 注入 agy 检查（测试用）：返回 null 表示可用，否则返回错误说明 */
   checkAgy?: (config: DockConfig) => string | null;
+  /** 注入 codex 检查（测试用）：返回 null 表示可用，否则返回错误说明 */
+  checkCodex?: (config: DockConfig) => string | null;
   /** 注入模型档案检查（测试用；默认读产品的 profile，P19-S3） */
   checkProfile?: (home: string) => string | null;
   /** 注入操作系统平台（测试用；默认 process.platform） */
@@ -226,6 +229,32 @@ export interface LauncherOptions {
 
 export const CLAUDE_NOT_FOUND_MESSAGE = `claude_not_found：未找到 Claude Code，安装方式：${CLAUDE_INSTALL_HINT}`;
 export const AGY_NOT_FOUND_MESSAGE = `agy_not_found：未找到 Antigravity CLI (agy)，安装方式：${AGY_INSTALL_HINT}`;
+export const CODEX_NOT_FOUND_MESSAGE = `codex_not_found：未找到 OpenAI Codex CLI (codex)，安装方式：${CODEX_INSTALL_HINT}`;
+
+/** 拉起窗口前检查 codex 是否可用（兼容 Windows .cmd/.bat 的 cmd.exe /d /s /c 包装） */
+export function defaultCheckCodex(
+  config: DockConfig,
+  deps: { platform?: NodeJS.Platform; existsFn?: (p: string) => boolean } = {},
+): string | null {
+  try {
+    const r = resolveCodex({
+      configCodexPath: config.codexPath,
+      platform: deps.platform,
+      exists: deps.existsFn,
+      runVersion: () => undefined,
+    });
+    const targetExe = (r.cmd.length >= 5 && r.cmd[0]?.toLowerCase() === "cmd.exe" && r.cmd[3]?.toLowerCase() === "/c")
+      ? (r.cmd[4] ?? "")
+      : (r.cmd[0] ?? "");
+    const exists = deps.existsFn ?? existsSync;
+    const isAbs = isAbsolute(targetExe) || /^[A-Za-z]:[\\/]/.test(targetExe);
+    if (!targetExe || (isAbs && !exists(targetExe))) return CODEX_NOT_FOUND_MESSAGE;
+    return null;
+  } catch (e) {
+    if (e instanceof CodexNotFoundError) return CODEX_NOT_FOUND_MESSAGE;
+    return null;
+  }
+}
 
 /** 拉起窗口前检查 agy 是否可用（兼容 Windows .cmd/.bat 的 cmd.exe /d /s /c 包装） */
 export function defaultCheckAgy(
@@ -293,6 +322,9 @@ export class Launcher {
     if (engine === "agy") {
       const agyErr = (this.opts.checkAgy ?? defaultCheckAgy)(this.opts.config);
       if (agyErr) return { ok: false, code: "launch_failed", message: agyErr };
+    } else if (engine === "codex") {
+      const codexErr = (this.opts.checkCodex ?? defaultCheckCodex)(this.opts.config);
+      if (codexErr) return { ok: false, code: "launch_failed", message: codexErr };
     } else {
       // P19-S3：产品配置了模型档案时，拉起之前先检查（Key 未填写、档案或模板缺失时不拉起窗口，说明里写要改的文件）
       const profileErr = (this.opts.checkProfile ?? defaultCheckProfile)(this.opts.home);
@@ -425,7 +457,7 @@ export class Launcher {
           line: buildStartCommandLine({
             shell: shellExe(kind, which),
             encoded,
-            ...(req.engine === "agy" ? { title: "AGY" } : {}),
+            ...(req.engine === "agy" ? { title: "AGY" } : req.engine === "codex" ? { title: "Codex" } : {}),
           }),
         });
       }

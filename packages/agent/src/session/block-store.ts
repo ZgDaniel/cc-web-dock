@@ -48,6 +48,15 @@ export class BlockStore {
   }
   get(id: string): Block | undefined { return this.blocks.get(id); }
   all(): Block[] { return [...this.blocks.values()].sort((a, b) => a.order - b.order); }
+  clear(): void {
+    this.blocks.clear();
+    this.full.clear();
+    this.fullBytes = 0;
+    this.orderCounter = 0;
+    // 推进 seqCounter 与 evictedMax，确保持有清空前 lastSeq 的离线浏览器重连时命中 reset=true
+    this.seqCounter += 1;
+    this.evictedMax = this.seqCounter;
+  }
   since(lastSeq: number): { reset: boolean; blocks: Block[] } {
     if (lastSeq < this.evictedMax || lastSeq > this.seqCounter) return { reset: true, blocks: this.all() };
     const blocks = [...this.blocks.values()].filter((b) => b.seq > lastSeq).sort((a, b) => a.seq - b.seq);
@@ -81,4 +90,51 @@ export class BlockStore {
     return v;
   }
   hasFull(blockId: string): boolean { return this.full.has(blockId); }
+}
+
+/** 单帧 blocks 明文字节上限（256KB 明文经 AES-GCM + base64url 后约 350KB，远低于 Hub 1MB 帧上限） */
+export const DEFAULT_BLOCKS_CHUNK_BYTES = 256 * 1024;
+
+export interface BlocksChunk {
+  reset: boolean;
+  blocks: Block[];
+}
+
+/**
+ * 将一批 Block 按 UTF-8 序列化字节上限切分为顺序批次，避免超大 sync/回填帧触发 Hub MAX_FRAME_BYTES 静默丢帧：
+ * - 空列表保留 1 个批次，确保 onSync / 清空语义不丢失；
+ * - 需拆分为多批且 reset=true 时按 seq 升序发出，使任意中途断线后的 lastSeq 均为精确水位，重连 since(lastSeq) 无损续传；
+ * - 首批继承 reset，后续批次固定 reset=false。
+ */
+export function chunkBlocksForSend(
+  blocks: Block[],
+  reset: boolean,
+  maxBytes = DEFAULT_BLOCKS_CHUNK_BYTES,
+): BlocksChunk[] {
+  if (blocks.length === 0) return [{ reset, blocks: [] }];
+  const limit = Math.max(1024, maxBytes);
+  if (byteLen(JSON.stringify(blocks)) <= limit) {
+    return [{ reset, blocks }];
+  }
+  const ordered = reset
+    ? [...blocks].sort((a, b) => a.seq - b.seq || a.order - b.order)
+    : blocks;
+  const chunks: BlocksChunk[] = [];
+  let cur: Block[] = [];
+  let curBytes = 2; // "[]"
+  for (const b of ordered) {
+    const bBytes = byteLen(JSON.stringify(b)) + 1;
+    if (cur.length > 0 && curBytes + bBytes > limit) {
+      chunks.push({ reset: chunks.length === 0 ? reset : false, blocks: cur });
+      cur = [b];
+      curBytes = 2 + bBytes;
+    } else {
+      cur.push(b);
+      curBytes += bBytes;
+    }
+  }
+  if (cur.length > 0) {
+    chunks.push({ reset: chunks.length === 0 ? reset : false, blocks: cur });
+  }
+  return chunks;
 }

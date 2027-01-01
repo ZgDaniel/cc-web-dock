@@ -121,7 +121,7 @@ const HUB_USAGE = [
   "  claudedock hub set [--url <wss://...>] [--token <token>] [--name <deviceName>]",
   "                     [--mirror <https://...|clear>] [--clear-mirror]",
   "                     [--launcher <auto|wt|pwsh|powershell|tmux|headless>]",
-  "                     [--engine <claude|agy>]",
+  "                     [--engine <claude|agy|codex>]",
   "                     [--allow-any-dir <true|false>]",
 ].join("\n");
 
@@ -228,7 +228,7 @@ export async function cmdHub(args: string[], flags: CliFlags, home = homeDir()):
       if (engineFlag !== undefined) {
         const e = engineFlag.trim().toLowerCase() as AgentEngine;
         if (!(ENGINES as readonly string[]).includes(e)) {
-          console.error("engine 取值无效（可选：claude | agy）");
+          console.error("engine 取值无效（可选：claude | agy | codex）");
           return 2;
         }
         raw.defaultEngine = e;
